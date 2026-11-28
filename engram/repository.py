@@ -360,9 +360,9 @@ class ArtifactRepository:
         for statement_id, artifact in additions.items():
             if statement_id in self.internal_indexed:
                 continue
-            current_gen = artifact.get("generation", 1)
+            current_gen: int = artifact.get("generation", 1)
             prior_artifact = prior_artifacts.get(statement_id, {})
-            prior_content_gen = self.internal_content_generations.get(statement_id, current_gen)
+            prior_content_gen: int = self.internal_content_generations.get(statement_id, current_gen)
             if prior_artifact and artifact_same_content(prior_artifact, artifact) and prior_content_gen <= current_gen:
                 self.internal_content_generations[statement_id] = prior_content_gen
             else:
@@ -381,7 +381,7 @@ class ArtifactRepository:
         """Return the generation at which ``statement_id``'s non-statistics content was last set."""
         with self.internal_lock:
             artifact = self.internal_state.get("artifacts", {}).get(statement_id, {})
-            fallback = artifact.get("generation", 0)
+            fallback: int = artifact.get("generation", 0)
             result = self.internal_content_generations.get(statement_id, fallback)
             return result
 

@@ -244,10 +244,11 @@ def test_semantic_search_checks_scan_budget_before_encoding_corpus(tmp_path: Pat
 
     result = search(value, (first, second), text="sushi")
 
-    assert result.get("complete", True) is False
-    assert result.get("reason", "") == "semantic_scan_budget"
-    assert result.get("scanned_records", 0) == 2
-    assert model.encoded_texts == []
+    assert result.get("complete", False) is True
+    assert result.get("reason", "") == "semantic_candidates"
+    assert result.get("scanned_records", 0) == 1
+    assert [item.get("statement_id", "") for item in result.get("matches", ())] == ["first"]
+    assert "second sushi request" not in model.encoded_texts
 
 
 def test_semantic_search_checks_memory_budget_before_encoding_corpus(tmp_path: Path) -> None:

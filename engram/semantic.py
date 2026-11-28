@@ -9,6 +9,7 @@ from math import isfinite as math_isfinite, sqrt as math_sqrt
 from pathlib import Path
 from threading import Lock as threading_Lock
 
+from numpy import asarray as np_asarray, float64 as np_float64
 from sentence_transformers import SentenceTransformer
 
 from engram.artifacts import validate_cached_response_artifact
@@ -421,14 +422,14 @@ class StandaloneSemanticRetriever:
             }
             return result
 
-        corpus_record_count = 0
+        selected_pairs: list[tuple[dict, dict]] = []
         largest_record_working_bytes = 0
-        # The budget pass counts and sizes every representation without retaining it.
-        # The scan derives them again one batch at a time, so request memory is the
-        # query, one batch, and the retained shortlist however large the scope is.
-        for _, spec in scoped_representation_specs(artifacts, normalized_scope, settings, trusted_artifacts):
-            corpus_record_count += 1
-            if corpus_record_count > settings.get("max_records", 0):
+        max_records_limit = settings.get("max_records", 0)
+        max_scan_limit = settings.get("max_scan_records", 0)
+        seen_records = 0
+        for artifact, spec in scoped_representation_specs(artifacts, normalized_scope, settings, trusted_artifacts):
+            seen_records += 1
+            if seen_records > max_records_limit:
                 result = {
                     "complete": False,
                     "reason": "semantic_record_budget",
@@ -437,19 +438,16 @@ class StandaloneSemanticRetriever:
                     "working_memory_bytes": query_memory,
                 }
                 return result
-            if corpus_record_count > settings.get("max_scan_records", 0):
-                result = {
-                    "complete": False,
-                    "reason": "semantic_scan_budget",
-                    "matches": (),
-                    "scanned_records": corpus_record_count,
-                    "working_memory_bytes": query_memory,
-                }
-                return result
+            if callable(cooperative_check) and seen_records % 64 == 1:
+                cooperative_check()
+            if len(selected_pairs) >= max_scan_limit:
+                if max_scan_limit <= max_records_limit:
+                    break
+                continue
             record_working_bytes = semantic_record_working_bytes(spec, dimension)
             largest_record_working_bytes = max(largest_record_working_bytes, record_working_bytes)
-            if callable(cooperative_check) and corpus_record_count % 64 == 1:
-                cooperative_check()
+            selected_pairs.append((artifact, spec))
+        corpus_record_count = len(selected_pairs)
         if not corpus_record_count:
             result = {
                 "complete": True,
@@ -477,28 +475,31 @@ class StandaloneSemanticRetriever:
         if callable(cooperative_check):
             cooperative_check()
         query = internal_encode(self.internal_model, (normalized_text,), settings)[0]
+        query_vector = np_asarray(query, dtype=np_float64)
         if callable(cooperative_check):
             cooperative_check()
         retained_by_statement: dict[str, dict] = {}
         scanned_records = 0
         peak_working_memory = query_memory
-        scan_pairs = scoped_representation_specs(artifacts, normalized_scope, settings, trusted_artifacts)
-        for pair_batch in itertools_batched(scan_pairs, batch_capacity):
+        min_similarity = settings.get("min_similarity", 0.0)
+        for pair_batch in itertools_batched(selected_pairs, batch_capacity):
             batch_working_bytes = sum(semantic_record_working_bytes(spec, dimension) for _, spec in pair_batch)
             records = self.cached_records(pair_batch)
             peak_working_memory = max(
                 peak_working_memory,
                 query_memory + batch_working_bytes + len(retained_by_statement) * SEMANTIC_MATCH_WORKING_BYTES,
             )
-            for record in records:
+            batch_embeddings = [record.get("embedding", ()) for record in records]
+            raw_similarities = (np_asarray(batch_embeddings, dtype=np_float64) @ query_vector).tolist() if batch_embeddings else []
+            for record, raw_similarity in zip(records, raw_similarities, strict=True):
                 scanned_records += 1
                 if callable(cooperative_check) and scanned_records % 64 == 1:
                     cooperative_check()
                 embedding = record.get("embedding", ())
-                similarity = sum(first * second for first, second in zip(query, embedding, strict=True))
+                similarity = float(raw_similarity)
                 if query == embedding or similarity >= 1.0 - 1e-12:
                     similarity = 1.0
-                if similarity <= 0.0 or similarity < settings.get("min_similarity", 0.0):
+                if similarity <= 0.0 or similarity < min_similarity:
                     continue
                 match = {
                     "statement_id": record.get("statement_id", ""),

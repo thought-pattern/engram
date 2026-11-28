@@ -7,6 +7,7 @@ response path. Each function that takes ``engram`` is bound on ``engram.core.Eng
 the method of the same name.
 """
 
+from contextvars import ContextVar, Token
 from logging import getLogger as logging_getLogger
 from pathlib import Path
 from time import monotonic_ns as time_monotonic_ns
@@ -26,6 +27,7 @@ from engram.constants_graph import (
 from engram.constants_relation import MAX_RELATION_CANDIDATES, MAX_RELATION_PLAN_ROWS
 from engram.errors import failure_origin
 from engram.graph import (
+    MemGraphConnection,
     canonical_entity_match_from_graph_row,
     canonical_predicate_match_from_graph_row,
     is_write_cypher,
@@ -42,6 +44,53 @@ from engram.text import extract_keywords, normalize
 from engram.validation import format_utc_timestamp
 
 logger = logging_getLogger("engram.core")
+
+PREDICATE_SURFACE_BATCH: ContextVar[tuple] = ContextVar("predicate_surface_batch", default=())
+RELATION_ONE_HOP_BATCH: ContextVar[tuple] = ContextVar("relation_one_hop_batch", default=())
+BY_ID_PROJECTION_BATCH: ContextVar[tuple] = ContextVar("by_id_projection_batch", default=())
+
+
+def unpatched_memgraph_client(engram, method_names: tuple[str, ...]) -> bool:
+    """Return whether ``engram`` holds an unpatched ``MemGraphConnection`` for ``method_names``."""
+    client = engram.graph_client
+    result = type(client) is MemGraphConnection and all(name not in client.__dict__ for name in method_names)
+    return result
+
+
+def open_predicate_surface_batch(surfaces: tuple[str, ...], *, limit: int) -> Token:
+    state = (surfaces, limit, {"loaded": False, "rows": {}})
+    token = PREDICATE_SURFACE_BATCH.set(state)
+    return token
+
+
+def close_predicate_surface_batch(token: Token) -> None:
+    PREDICATE_SURFACE_BATCH.reset(token)
+
+
+def open_relation_one_hop_batch(
+    subject_entity_ids: tuple[str, ...],
+    predicate_id: str,
+    *,
+    row_limit: int,
+    discovered_proposition_ids: list[str],
+) -> Token:
+    state = (subject_entity_ids, predicate_id, row_limit, discovered_proposition_ids, {"loaded": False, "rows": {}})
+    token = RELATION_ONE_HOP_BATCH.set(state)
+    return token
+
+
+def close_relation_one_hop_batch(token: Token) -> None:
+    RELATION_ONE_HOP_BATCH.reset(token)
+
+
+def open_by_id_projection_batch(proposition_ids: list[str]) -> Token:
+    state = (proposition_ids, {"loaded": False, "rows": {}})
+    token = BY_ID_PROJECTION_BATCH.set(state)
+    return token
+
+
+def close_by_id_projection_batch(token: Token) -> None:
+    BY_ID_PROJECTION_BATCH.reset(token)
 
 
 def graph_records_to_facts(records: list) -> list[tuple[str, str, str]]:
@@ -248,6 +297,27 @@ def current_proposition_projection(
     if not engram.graph_client:
         result = ()
         return result
+    batch_state = BY_ID_PROJECTION_BATCH.get()
+    if batch_state and unpatched_memgraph_client(engram, ("proposition_projection_by_id", "proposition_projections_by_ids")):
+        batch_ids, cache_box = batch_state
+        if not cache_box.get("loaded", False):
+            merged_ids = tuple(dict.fromkeys([*batch_ids, proposition_id]))
+            batch_lookup = engram.graph_operation("proposition_projections_by_ids")
+            try:
+                fetched = batch_lookup(merged_ids, basis_window)
+            except RuntimeError as err:
+                result = failed_graph_read("current_proposition_projection", err, ())
+                if raise_on_failure:
+                    raise
+                return result
+            cache_box["rows"] = {
+                key: tuple(validate_proposition_projection(row) for row in value) for key, value in fetched.items()
+            }
+            cache_box["loaded"] = True
+        cached_rows = cache_box.get("rows", {})
+        if proposition_id in cached_rows:
+            result = cached_rows.get(proposition_id, ())
+            return result
     lookup = engram.graph_operation("proposition_projection_by_id")
     try:
         rows = lookup(proposition_id, basis_window)
@@ -259,6 +329,39 @@ def current_proposition_projection(
     if not isinstance(rows, list) or len(rows) > 1:
         raise ValueError("Proposition projection revalidation boundary returned an invalid collection")
     result = tuple(validate_proposition_projection(row) for row in rows)
+    return result
+
+
+def current_proposition_projections(
+    engram,
+    proposition_ids: tuple[str, ...],
+    basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    *,
+    raise_on_failure: bool = False,
+) -> dict[str, tuple[dict, ...]]:
+    """Re-read multiple canonical Propositions by ID in a single batched Bolt call when supported."""
+    unique_ids = tuple(dict.fromkeys(value for value in proposition_ids if isinstance(value, str) and value))
+    if not unique_ids or not engram.graph_client:
+        result: dict[str, tuple[dict, ...]] = {}
+        return result
+    if unpatched_memgraph_client(engram, ("proposition_projection_by_id", "proposition_projections_by_ids")):
+        batch_lookup = engram.graph_operation("proposition_projections_by_ids")
+        try:
+            fetched = batch_lookup(unique_ids, basis_window)
+        except RuntimeError as err:
+            failed_graph_read("current_proposition_projections", err, {})
+            if raise_on_failure:
+                raise
+            result = {}
+            return result
+        result = {
+            prop_id: tuple(validate_proposition_projection(row) for row in fetched.get(prop_id, [])) for prop_id in unique_ids
+        }
+        return result
+    result = {
+        prop_id: current_proposition_projection(engram, prop_id, basis_window, raise_on_failure=raise_on_failure)
+        for prop_id in unique_ids
+    }
     return result
 
 
@@ -316,45 +419,46 @@ def structured_proposition_projections(
         return result
     search = engram.graph_operation("structured_proposition_projections")
     run_cooperative_check(cooperative_check)
-    requests: list[tuple[PropositionProjectionQuery, str]] = []
-    entities = extract_entities(text)
-    if entities:
-        requests.extend(
-            (PropositionProjectionQuery.STRUCTURED_ENTITY, str(entity.get("text", "")))
-            for entity in entities[:MAX_STRUCTURED_PROPOSITION_PROJECTION_TERMS]
-        )
-    else:
-        keywords = extract_keywords(normalize(text), engram.config.get("stopwords", set()))
-        requests.extend(
-            (PropositionProjectionQuery.STRUCTURED_KEYWORD, keyword)
-            for keyword in keywords[:MAX_STRUCTURED_PROPOSITION_PROJECTION_TERMS]
-        )
     retained: dict[str, dict] = {}
-    for projection_id, value in requests:
-        run_cooperative_check(cooperative_check)
-        if len(retained) >= row_limit:
-            break
-        try:
-            rows = search(value, projection_id=projection_id, limit=row_limit, basis_window=basis_window)
-        except RuntimeError as err:
-            result = failed_graph_read("structured_proposition_projections", err, [])
-            return result
-        if not isinstance(rows, list) or len(rows) > row_limit:
-            raise ValueError("structured Proposition projection boundary returned an invalid collection")
-        validated_rows = [validate_proposition_projection(row) for row in rows]
-        for row in validated_rows:
-            proposition_id = row.get("proposition_id", "")
-            if proposition_id in retained:
-                if retained.get(proposition_id, {}) != row:
-                    raise ValueError(f"conflicting structured Proposition projections for Proposition ID: {proposition_id}")
-                continue
-            if len(retained) < row_limit:
-                retained[proposition_id] = row
-        run_cooperative_check(cooperative_check)
-        require_working_memory(
-            estimate_working_bytes([proposition_projection_to_dict(projection) for projection in retained.values()]),
-            max_working_memory_bytes,
-        )
+    entities = extract_entities(text)
+    entity_requests = [
+        (PropositionProjectionQuery.STRUCTURED_ENTITY, str(entity.get("text", "")))
+        for entity in entities[:MAX_STRUCTURED_PROPOSITION_PROJECTION_TERMS]
+    ]
+    keyword_requests = [
+        (PropositionProjectionQuery.STRUCTURED_KEYWORD, keyword)
+        for keyword in extract_keywords(normalize(text), engram.config.get("stopwords", set()))[
+            :MAX_STRUCTURED_PROPOSITION_PROJECTION_TERMS
+        ]
+    ]
+    for stage_requests in (entity_requests, keyword_requests):
+        if retained or not stage_requests:
+            continue
+        for projection_id, value in stage_requests:
+            run_cooperative_check(cooperative_check)
+            if len(retained) >= row_limit:
+                break
+            try:
+                rows = search(value, projection_id=projection_id, limit=row_limit, basis_window=basis_window)
+            except RuntimeError as err:
+                result = failed_graph_read("structured_proposition_projections", err, [])
+                return result
+            if not isinstance(rows, list) or len(rows) > row_limit:
+                raise ValueError("structured Proposition projection boundary returned an invalid collection")
+            validated_rows = [validate_proposition_projection(row) for row in rows]
+            for row in validated_rows:
+                proposition_id = row.get("proposition_id", "")
+                if proposition_id in retained:
+                    if retained.get(proposition_id, {}) != row:
+                        raise ValueError(f"conflicting structured Proposition projections for Proposition ID: {proposition_id}")
+                    continue
+                if len(retained) < row_limit:
+                    retained[proposition_id] = row
+            run_cooperative_check(cooperative_check)
+            require_working_memory(
+                estimate_working_bytes([proposition_projection_to_dict(projection) for projection in retained.values()]),
+                max_working_memory_bytes,
+            )
     result = [retained.get(proposition_id, {}) for proposition_id in sorted(retained)]
     return result
 
@@ -383,8 +487,28 @@ def canonical_predicate_matches(engram, surface: str, *, limit: int = MAX_RELATI
     if not engram.graph_client:
         result = []
         return result
-    search = engram.graph_operation("canonical_predicate_matches")
     run_cooperative_check(cooperative_check)
+    batch_state = PREDICATE_SURFACE_BATCH.get()
+    if batch_state and unpatched_memgraph_client(engram, ("canonical_predicate_matches", "canonical_predicate_matches_batch")):
+        surfaces, batch_limit, cache_box = batch_state
+        if batch_limit == limit:
+            if not cache_box.get("loaded", False):
+                batch_search = engram.graph_operation("canonical_predicate_matches_batch")
+                try:
+                    fetched = batch_search((*surfaces, surface), limit=limit)
+                except RuntimeError as err:
+                    result = failed_graph_read("canonical_predicate_matches", err, [])
+                    return result
+                cache_box["rows"] = {
+                    key: [canonical_predicate_match_from_graph_row(row) for row in value] for key, value in fetched.items()
+                }
+                cache_box["loaded"] = True
+            cached_rows = cache_box.get("rows", {})
+            if surface in cached_rows:
+                result = list(cached_rows.get(surface, []))
+                run_cooperative_check(cooperative_check)
+                return result
+    search = engram.graph_operation("canonical_predicate_matches")
     try:
         rows = search(surface, limit=limit)
     except RuntimeError as err:
@@ -417,17 +541,54 @@ def relation_one_hop_proposition_projections(
     if not row_limit or not engram.graph_client:
         result = []
         return result
-    search = engram.graph_operation("relation_one_hop_proposition_projections")
     run_cooperative_check(cooperative_check)
-    try:
-        rows = search(
-            subject_entity_id, predicate_id, limit=row_limit, include_historical=include_historical, basis_window=basis_window
-        )
-    except RuntimeError as err:
-        result = failed_graph_read("relation_one_hop_proposition_projections", err, [])
-        if raise_on_failure:
-            raise
-        return result
+    rows: object = ()
+    batch_state = RELATION_ONE_HOP_BATCH.get()
+    if batch_state and unpatched_memgraph_client(
+        engram, ("relation_one_hop_proposition_projections", "relation_one_hop_proposition_projections_batch")
+    ):
+        batch_subjects, batch_predicate, batch_limit, discovered_ids, cache_box = batch_state
+        if batch_predicate == predicate_id and row_limit <= batch_limit:
+            if not cache_box.get("loaded", False):
+                batch_search = engram.graph_operation("relation_one_hop_proposition_projections_batch")
+                try:
+                    fetched = batch_search(
+                        (*batch_subjects, subject_entity_id),
+                        predicate_id,
+                        limit=batch_limit,
+                        include_historical=include_historical,
+                        basis_window=basis_window,
+                    )
+                except RuntimeError as err:
+                    result = failed_graph_read("relation_one_hop_proposition_projections", err, [])
+                    if raise_on_failure:
+                        raise
+                    return result
+                cache_box["rows"] = fetched
+                cache_box["loaded"] = True
+                for subject_rows in fetched.values():
+                    for item in subject_rows:
+                        prop_id = item.get("projection", {}).get("proposition_id", "")
+                        if prop_id:
+                            discovered_ids.append(prop_id)
+            cached_map = cache_box.get("rows", {})
+            if subject_entity_id in cached_map:
+                rows = list(cached_map.get(subject_entity_id, [])[:row_limit])
+    if rows == ():
+        search = engram.graph_operation("relation_one_hop_proposition_projections")
+        try:
+            rows = search(
+                subject_entity_id,
+                predicate_id,
+                limit=row_limit,
+                include_historical=include_historical,
+                basis_window=basis_window,
+            )
+        except RuntimeError as err:
+            result = failed_graph_read("relation_one_hop_proposition_projections", err, [])
+            if raise_on_failure:
+                raise
+            return result
     if not isinstance(rows, list) or len(rows) > row_limit:
         raise ValueError("relation one-hop boundary returned an invalid collection")
     result = [validate_relation_proposition_projection(row) for row in rows]
@@ -533,9 +694,10 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "") -> str:
                     raise_on_failure=True,
                 )
                 facts.extend(graph_records_to_facts(records))
-        else:
+        if not facts:
             # Keyword fallback: match a canonical Entity whose primary label
-            # contains a query keyword, then return its current surface triples.
+            # contains a query keyword when no entity was extracted or entity
+            # lookup returned zero matching rows.
             keywords = tuple(dict.fromkeys(extract_keywords(normalize(text), engram.config.get("stopwords", set()))))
             for keyword in keywords:
                 records = engram.graph_query(

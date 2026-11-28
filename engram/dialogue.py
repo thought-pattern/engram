@@ -9,6 +9,9 @@ cache, and which sentence should represent a multi-sentence turn.
 
 from re import IGNORECASE, findall as re_findall, finditer as re_finditer, search as re_search, sub as re_sub
 
+from nltk.tag import pos_tag
+from nltk.tokenize import word_tokenize
+
 from engram.constants import EMPTY_MAPPING
 from engram.constants_dialogue import (
     DIALOGUE_ACKNOWLEDGMENT,
@@ -24,12 +27,12 @@ from engram.constants_dialogue import (
     DIALOGUE_ENTITY_LABEL_PRIORITY,
     DIALOGUE_ENTITY_LEADS,
     DIALOGUE_FACT,
+    DIALOGUE_GRAMMATICAL_TOPIC_WORDS,
     DIALOGUE_GRATITUDE,
     DIALOGUE_GRATITUDE_RE,
     DIALOGUE_GREETING,
     DIALOGUE_GREETING_RE,
     DIALOGUE_HEDGE_RE,
-    DIALOGUE_INVALID_TOPIC_WORDS,
     DIALOGUE_META_FACT_WORDS,
     DIALOGUE_OPINION,
     DIALOGUE_OPINION_RE,
@@ -54,6 +57,151 @@ from engram.constants_dialogue import (
 from engram.constants_language import ARTICLES, KIND_COMMAND, KIND_QUESTION
 from engram.constants_relation import MAX_CONTEXTUAL_TOPIC_BYTES
 from engram.nlp import input_kind, span_is_proper_noun
+from engram.nltk_data import NLTK_RESOURCES
+
+DOMAIN_COMPOUND_HEADS = {"note", "point", "test"}
+THIRD_PERSON_POSSESSIVES = {"her", "his", "its", "their"}
+UNSTABLE_PREDICATIVE_WORDS = {"temporary", "unknown", "unsure"}
+DISCOURSE_HEAD_SPECIFIERS = (
+    ARTICLES
+    | DIALOGUE_GRAMMATICAL_TOPIC_WORDS
+    | DIALOGUE_TOPIC_LEADING_MODIFIERS
+    | DIALOGUE_DISCOURSE_FACT_SUBJECT_LEADS
+    | DIALOGUE_QUALIFIED_FACT_SUBJECT_LEADS
+    | {
+        "another",
+        "bad",
+        "big",
+        "brief",
+        "central",
+        "clear",
+        "current",
+        "earlier",
+        "easy",
+        "extra",
+        "fair",
+        "final",
+        "first",
+        "further",
+        "good",
+        "great",
+        "hard",
+        "helpful",
+        "important",
+        "interesting",
+        "key",
+        "last",
+        "later",
+        "little",
+        "long",
+        "main",
+        "new",
+        "next",
+        "old",
+        "one",
+        "only",
+        "other",
+        "present",
+        "previous",
+        "prior",
+        "quick",
+        "real",
+        "recent",
+        "same",
+        "second",
+        "short",
+        "simple",
+        "single",
+        "small",
+        "third",
+        "today",
+        "tomorrow",
+        "useful",
+        "valid",
+        "whole",
+        "yesterday",
+    }
+)
+
+
+def is_substantive_domain_compound(tagged_span: list[tuple[str, str]], index: int) -> bool:
+    """Return whether ``tagged_span[index]`` is a domain compound head rather than discourse metadata."""
+    if index + 1 < len(tagged_span) and tagged_span[index + 1][0].lower() == "about":
+        return False
+    has_classifier = False
+    for prev_index in range(index - 1, -1, -1):
+        prev_word, prev_pos = tagged_span[prev_index]
+        lowered = prev_word.lower()
+        if prev_pos in {"IN", "CC", "TO", ",", ":", ";"}:
+            break
+        if prev_pos == "POS" or lowered in {"'s", "’s"}:
+            return False
+        if prev_pos.startswith(("NN", "JJ", "VBG", "VBN")) and lowered not in DISCOURSE_HEAD_SPECIFIERS:
+            has_classifier = True
+    return has_classifier
+
+
+def span_has_discourse_word(span: str, word_set: set[str], *, meta_complement: bool = False) -> bool:
+    """Return whether ``span`` uses any word from ``word_set`` as a discourse or vague head."""
+    words = {word.lower() for word in re_findall(r"[\w'-]+", span)}
+    matched = words & word_set
+    if not matched:
+        return False
+    if matched - DOMAIN_COMPOUND_HEADS:
+        return True
+    if meta_complement:
+        return True
+    NLTK_RESOURCES.require()
+    tagged = pos_tag(word_tokenize(span))
+    for index, (word, _) in enumerate(tagged):
+        if word.lower() in matched and not is_substantive_domain_compound(tagged, index):
+            return True
+    return False
+
+
+def topic_has_invalid_word(topic: str) -> bool:
+    """Return whether ``topic`` contains discourse, grammatical, or unresolved words."""
+    topic_words = {word.lower() for word in re_findall(r"[\w'-]+", topic)}
+    if not topic_words:
+        return True
+    if topic_words & DIALOGUE_WH_TOPIC_WORDS:
+        return True
+    grammatical = topic_words & DIALOGUE_GRAMMATICAL_TOPIC_WORDS
+    if grammatical:
+        if grammatical - THIRD_PERSON_POSSESSIVES:
+            return True
+        NLTK_RESOURCES.require()
+        tagged = pos_tag(word_tokenize(topic))
+        seen_noun = False
+        for word, pos in tagged:
+            if word.lower() in THIRD_PERSON_POSSESSIVES and not seen_noun:
+                return True
+            if pos.startswith("NN"):
+                seen_noun = True
+    result = span_has_discourse_word(topic, DIALOGUE_META_FACT_WORDS | DIALOGUE_VAGUE_FACT_SUBJECTS)
+    return result
+
+
+def object_has_unstable_predicative_head(obj: str) -> bool:
+    """Return whether ``obj`` uses ``temporary``/``unknown``/``unsure`` without a modified noun head."""
+    object_words = {word.lower() for word in re_findall(r"[\w'-]+", obj)}
+    if not object_words & UNSTABLE_PREDICATIVE_WORDS:
+        return False
+    NLTK_RESOURCES.require()
+    tagged = pos_tag(word_tokenize(obj))
+    for index, (word, _) in enumerate(tagged):
+        if word.lower() not in UNSTABLE_PREDICATIVE_WORDS:
+            continue
+        modifies_noun = False
+        for next_word, next_pos in tagged[index + 1 :]:
+            if next_pos in {"IN", "CC", "TO", ",", ":", ";", "."} or next_pos.startswith("VB"):
+                break
+            if next_pos.startswith("NN") and next_word.lower() not in DIALOGUE_VAGUE_FACT_SUBJECTS:
+                modifies_noun = True
+                break
+        if not modifies_noun:
+            return True
+    return False
 
 
 def classify_dialogue_act(text: str, fact: dict = EMPTY_MAPPING) -> str:
@@ -119,8 +267,7 @@ def clean_topic(value: str) -> str:
     if len(topic.encode("utf-8")) > MAX_CONTEXTUAL_TOPIC_BYTES:
         result = ""
         return result
-    topic_words = {word.lower() for word in re_findall(r"[\w'-]+", topic)}
-    if not topic_words or topic_words & DIALOGUE_INVALID_TOPIC_WORDS:
+    if topic_has_invalid_word(topic):
         result = ""
         return result
     return topic
@@ -165,8 +312,7 @@ def infer_active_topic(
     fact_subject = fact.get("subject", "")
     if fact_subject and not DIALOGUE_DISCOURSE_TOPIC_PREFIX_RE.match(text):
         subject = clean_topic(str(fact_subject))
-        subject_words = {word.lower() for word in re_findall(r"[\w'-]+", subject)}
-        if subject and not subject_words & DIALOGUE_INVALID_TOPIC_WORDS:
+        if subject and not topic_has_invalid_word(subject):
             return subject
     for entity in reversed(entities):
         if entity.get("label", "") in {
@@ -274,25 +420,26 @@ def conversational_fact_admission(fact: dict, text: str) -> dict:
         return result
     subject_words = set(subject_tokens)
     object_words = {word.lower() for word in re_findall(r"[\w'-]+", obj)}
+    meta_complement = bool(re_search(r"^\s*(?:about|that)\b", obj, IGNORECASE))
     if subject_tokens[0] in DIALOGUE_DISCOURSE_FACT_SUBJECT_LEADS:
         result = {"admitted": False, "reason": "discourse_subject"}
         return result
     if subject_tokens[0] in DIALOGUE_QUALIFIED_FACT_SUBJECT_LEADS:
         result = {"admitted": False, "reason": "qualified_subject"}
         return result
-    if subject_words & DIALOGUE_META_FACT_WORDS:
+    if span_has_discourse_word(subject, DIALOGUE_META_FACT_WORDS, meta_complement=meta_complement):
         result = {"admitted": False, "reason": "meta_subject"}
         return result
     if subject_words & DIALOGUE_WH_TOPIC_WORDS:
         result = {"admitted": False, "reason": "wh_subject"}
         return result
-    if subject_words & DIALOGUE_VAGUE_FACT_SUBJECTS:
+    if span_has_discourse_word(subject, DIALOGUE_VAGUE_FACT_SUBJECTS, meta_complement=meta_complement):
         result = {"admitted": False, "reason": "vague_subject"}
         return result
     if object_words & DIALOGUE_PERSONAL_FACT_OBJECT_WORDS:
         result = {"admitted": False, "reason": "personal_object"}
         return result
-    if object_words & {"temporary", "unknown", "unsure"}:
+    if object_has_unstable_predicative_head(obj):
         result = {"admitted": False, "reason": "unstable_object"}
         return result
     result = {"admitted": True, "reason": "admitted"}

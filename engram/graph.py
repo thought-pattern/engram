@@ -55,9 +55,11 @@ from engram.constants_graph import (
     MAX_VECTOR_INDEX_NAME_BYTES,
     PROPOSITION_MODALITY_OPERATORS,
     PROPOSITION_POLARITIES,
+    PROPOSITION_PROJECTION_ASSERTION_SELECTION,
     PROPOSITION_PROJECTION_BY_ID_QUERY,
     PROPOSITION_PROJECTION_FIELDS,
     PROPOSITION_PROJECTION_RECORD_FIELDS,
+    PROPOSITION_PROJECTION_RETURN,
     RELATION_ONE_HOP_PROPOSITION_PROJECTION_QUERY,
     RELATION_ONE_HOP_RESULT_FIELDS,
     STRUCTURED_ENTITY_PROPOSITION_PROJECTION_QUERY,
@@ -91,6 +93,79 @@ logger = logging_getLogger(__name__)
 
 
 FIXED_READ_PROCEDURE_QUERIES = (VECTOR_PROPOSITION_PROJECTION_QUERY, VECTOR_SEARCH_PROPOSITIONS_QUERY, VECTOR_INDEX_REACH_QUERY)
+PROPOSITION_PROJECTIONS_BY_IDS_QUERY = (
+    "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
+    "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
+    "MATCH (c)-[:HAS_ARGUMENT]->(object_binding:SemanticBinding)-[:BINDS_ENTITY]->(object:Entity) "
+    "MATCH (c)-[support:SUPPORTED_BY]->(assertion:Assertion) "
+    "WHERE subject_binding.role = 'subject' AND object_binding.role = 'object' "
+    "AND c.id IN $proposition_ids "
+    "AND ((c.lifecycle_disposition = 'active' AND c.retired_at IS NULL) OR c.retired_at IS NOT NULL) "
+    "AND assertion.lifecycle_disposition = 'active' "
+    "AND assertion.retired_at IS NULL AND support.retired_at IS NULL "
+    + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + PROPOSITION_PROJECTION_RETURN
+    + "0.0 AS structured_match, false AS structured_match_available, "
+    "0.0 AS semantic_similarity, false AS semantic_similarity_available "
+    "ORDER BY c.id LIMIT $limit"
+)
+CANONICAL_PREDICATE_MATCH_BATCH_QUERY = (
+    "MATCH (predicate:Predicate) "
+    "WITH predicate, coalesce(predicate.synonyms, []) AS synonyms, "
+    "coalesce(predicate.primary_label, predicate.label, predicate.canonical_id) AS primary_label, "
+    "coalesce(predicate.object_type, 'UNKNOWN') AS object_type "
+    "WITH predicate.canonical_id AS canonical_id, primary_label, synonyms, object_type, "
+    "toLower(predicate.canonical_id) AS folded_id, toLower(primary_label) AS folded_label, "
+    "[synonym IN synonyms | toLower(synonym)] AS folded_synonyms "
+    "UNWIND $surfaces AS surface "
+    "WITH surface, toLower(surface) AS folded_surface, canonical_id, primary_label, synonyms, object_type, "
+    "folded_id, folded_label, folded_synonyms "
+    "WHERE folded_id = folded_surface OR folded_label = folded_surface OR folded_surface IN folded_synonyms "
+    "RETURN surface, canonical_id, primary_label, synonyms, object_type "
+    "ORDER BY surface, CASE WHEN folded_id = folded_surface OR folded_label = folded_surface THEN 0 ELSE 1 END, "
+    "canonical_id LIMIT $limit"
+)
+RELATION_ONE_HOP_BATCH_QUERY = (
+    "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
+    "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
+    "MATCH (c)-[:HAS_ARGUMENT]->(object_binding:SemanticBinding)-[:BINDS_ENTITY]->(object:Entity) "
+    "MATCH (c)-[support:SUPPORTED_BY]->(assertion:Assertion) "
+    "WHERE subject_binding.role = 'subject' AND object_binding.role = 'object' "
+    "AND subject.canonical_id IN $subject_entity_ids AND predicate.canonical_id = $predicate_id "
+    "AND ((c.lifecycle_disposition = 'active' AND c.retired_at IS NULL) "
+    "OR ($include_historical = true AND c.retired_at IS NOT NULL)) "
+    "AND assertion.lifecycle_disposition = 'active' AND assertion.retired_at IS NULL "
+    "AND support.retired_at IS NULL "
+    + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + PROPOSITION_PROJECTION_RETURN
+    + "1.0 AS structured_match, true AS structured_match_available, "
+    "0.0 AS semantic_similarity, false AS semantic_similarity_available, "
+    "object.primary_label AS object_label, coalesce(object.entity_type, 'UNKNOWN') AS object_type, "
+    "coalesce(predicate.cardinality, 'UNKNOWN') AS predicate_cardinality "
+    "ORDER BY subject.canonical_id, c.id LIMIT $limit"
+)
+REVALIDATED_RELATION_ONE_HOP_QUERY = (
+    "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
+    "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
+    "MATCH (c)-[:HAS_ARGUMENT]->(object_binding:SemanticBinding)-[:BINDS_ENTITY]->(object:Entity) "
+    "MATCH (c)-[support:SUPPORTED_BY]->(assertion:Assertion) "
+    "WHERE subject_binding.role = 'subject' AND object_binding.role = 'object' "
+    "AND subject.canonical_id = $subject_entity_id AND predicate.canonical_id = $predicate_id "
+    "AND ((c.lifecycle_disposition = 'active' AND c.retired_at IS NULL) "
+    "OR ($include_historical = true AND c.retired_at IS NOT NULL)) "
+    "AND assertion.lifecycle_disposition = 'active' AND assertion.retired_at IS NULL "
+    "AND support.retired_at IS NULL "
+    + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + PROPOSITION_PROJECTION_RETURN
+    + "1.0 AS structured_match, true AS structured_match_available, "
+    "0.0 AS semantic_similarity, false AS semantic_similarity_available, "
+    "object.primary_label AS object_label, coalesce(object.entity_type, 'UNKNOWN') AS object_type, "
+    "coalesce(predicate.cardinality, 'UNKNOWN') AS predicate_cardinality, "
+    "subject.primary_label AS subject_label, "
+    "coalesce(predicate.primary_label, predicate.label, predicate.canonical_id) AS predicate_label "
+    "ORDER BY c.id LIMIT $limit"
+)
+REVALIDATED_RELATION_ONE_HOP_FIELDS = RELATION_ONE_HOP_RESULT_FIELDS | {"subject_label", "predicate_label"}
 
 
 def is_connection_error(err: BaseException) -> bool:
@@ -619,31 +694,43 @@ def decode_relation_projection_rows(rows: object, limit: int) -> list[dict]:
     return result
 
 
-def nearest_passing_rows(connection, statement: str, parameters: dict, limit: int) -> list:
+def nearest_passing_rows(
+    connection,
+    statement: str,
+    parameters: dict,
+    limit: int,
+    *,
+    max_window: int = MAX_GRAPH_VECTOR_LIMIT,
+) -> list:
     """Read up to ``limit`` rows of a fixed vector statement whose filters follow the index's nearest window.
 
     The index answers with the window's nearest Propositions of every shape and the statement's filters drop those
-    that do not pass, so the window starts at ``limit`` and doubles until ``limit`` rows pass or fewer of the window's
-    index rows than the window reach the similarity floor, when the index holds no further candidate. The rows are
-    then the nearest passing ones, as if the filters applied before the nearest were taken.
+    that do not pass, so the window starts at ``limit`` and doubles up to the bounded recall ceiling until ``limit``
+    rows pass or fewer of the window's index rows than the window reach the similarity floor, when the index holds no
+    further candidate.
     """
     reach_parameters = {
         "index_name": parameters.get("index_name", ""),
         "query_embedding": parameters.get("query_embedding", []),
         "min_similarity": parameters.get("min_similarity", 0.0),
     }
+    ceiling = max(limit, min(max_window, MAX_GRAPH_READ_ROWS))
+    max_steps = ceiling.bit_length() + 2
     window = limit
     reads = 0
-    while True:
+    previous_reached = -1
+    rows: list = []
+    for _ in range(max_steps):
         rows = connection.execute(statement, {**parameters, "window": window, "limit": limit})
         reads += 1
-        if len(rows) >= limit:
+        if len(rows) >= limit or window >= ceiling:
             break
         reach = connection.execute(VECTOR_INDEX_REACH_QUERY, {**reach_parameters, "window": window})
         reached = reach[0].get("reached", 0) if reach and isinstance(reach[0], dict) else 0
-        if not isinstance(reached, int) or reached < window:
+        if isinstance(reached, bool) or not isinstance(reached, int) or reached < window or reached <= previous_reached:
             break
-        window *= 2
+        previous_reached = reached
+        window = min(window * 2, ceiling)
     if reads > 1:
         logger.info(
             "code=graph_vector_window_widened Vector read widened its index window to %d rows "
@@ -1275,6 +1362,197 @@ class MemGraphConnection:
             PROPOSITION_PROJECTION_BY_ID_QUERY, {"proposition_id": identifier, **assertion_basis_parameters(basis_window)}
         )
         result = decode_projection_rows(rows, PropositionProjectionQuery.BY_ID, "", 1)
+        return result
+
+    def proposition_projections_by_ids(
+        self,
+        proposition_ids: tuple[str, ...],
+        basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    ) -> dict[str, list[dict]]:
+        """Re-read multiple Propositions by ID in bounded Bolt batches."""
+        if not isinstance(proposition_ids, tuple):
+            raise InvalidRequestError("Proposition projection batch proposition_ids must be a tuple")
+        unique_ids = tuple(
+            dict.fromkeys(
+                require_identifier(
+                    value,
+                    "Proposition projection revalidation proposition_id",
+                    maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES,
+                )
+                for value in proposition_ids
+            )
+        )
+        if not unique_ids:
+            result: dict[str, list[dict]] = {}
+            return result
+        basis_params = assertion_basis_parameters(basis_window)
+        chunk_size = max(1, MAX_PROPOSITION_PROJECTION_ROWS // 2)
+        by_id: dict[str, list[dict]] = {identifier: [] for identifier in unique_ids}
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = list(unique_ids[start : start + chunk_size])
+            row_limit = min(MAX_PROPOSITION_PROJECTION_ROWS, max(2, len(chunk) * 2))
+            rows = self.execute(
+                PROPOSITION_PROJECTIONS_BY_IDS_QUERY,
+                {"proposition_ids": chunk, "limit": row_limit, **basis_params},
+            )
+            decoded = decode_projection_rows(rows, PropositionProjectionQuery.BY_ID, "", len(chunk))
+            for item in decoded:
+                prop_id = item.get("proposition_id", "")
+                if prop_id in by_id:
+                    by_id[prop_id] = [item]
+        result = by_id
+        return result
+
+    def canonical_predicate_matches_batch(
+        self,
+        surfaces: tuple[str, ...],
+        *,
+        limit: int = MAX_RELATION_CANDIDATES,
+    ) -> dict[str, list[dict]]:
+        """Resolve multiple Predicate surfaces in one read-only Bolt query."""
+        if not isinstance(surfaces, tuple):
+            raise InvalidRequestError("canonical Predicate batch surfaces must be a tuple")
+        row_limit = projection_int(limit, "canonical Predicate match limit", 1, MAX_RELATION_CANDIDATES)
+        terms = tuple(
+            dict.fromkeys(
+                require_text(surface, "canonical Predicate surface", MAX_RELATION_LABEL_BYTES, allow_empty=False)
+                for surface in surfaces
+            )
+        )
+        if not terms:
+            result: dict[str, list[dict]] = {}
+            return result
+        batch_limit = min(MAX_GRAPH_READ_ROWS, max(row_limit, len(terms) * (row_limit + 1)))
+        rows = self.execute(
+            CANONICAL_PREDICATE_MATCH_BATCH_QUERY,
+            {"surfaces": list(terms), "limit": batch_limit},
+        )
+        if not isinstance(rows, list) or len(rows) > batch_limit:
+            raise InvalidRequestError("canonical Predicate batch query returned an invalid collection")
+        grouped: dict[str, list[dict]] = {term: [] for term in terms}
+        seen_ids: dict[str, set[str]] = {term: set() for term in terms}
+        expected_fields = CANONICAL_PREDICATE_MATCH_FIELDS | {"surface"}
+        for row in rows:
+            if not isinstance(row, Mapping) or set(row) != expected_fields:
+                raise InvalidRequestError("canonical Predicate batch row has invalid fields")
+            surface_value = require_text(row.get("surface", ""), "canonical Predicate surface", MAX_RELATION_LABEL_BYTES)
+            if surface_value not in grouped:
+                continue
+            predicate_row = {field: item for field, item in row.items() if field in CANONICAL_PREDICATE_MATCH_FIELDS}
+            decoded_row = canonical_predicate_match_from_graph_row(predicate_row)
+            canonical_id = decoded_row.get("canonical_id", "")
+            surface_seen = seen_ids.get(surface_value, set())
+            if canonical_id in surface_seen:
+                raise InvalidRequestError("canonical Predicate query returned duplicate identities")
+            surface_seen.add(canonical_id)
+            bucket = grouped.get(surface_value, [])
+            if len(bucket) < row_limit:
+                bucket.append(decoded_row)
+        result = {}
+        for term in terms:
+            folded_term = term.casefold()
+            result[term] = sorted(
+                grouped.get(term, []),
+                key=lambda item, folded=folded_term: (
+                    item.get("primary_label", "").casefold() != folded and item.get("canonical_id", "").casefold() != folded,
+                    item.get("canonical_id", ""),
+                ),
+            )
+        return result
+
+    def relation_one_hop_proposition_projections_batch(
+        self,
+        subject_entity_ids: tuple[str, ...],
+        predicate_id: str,
+        *,
+        limit: int = MAX_RELATION_PLAN_ROWS,
+        include_historical: bool = False,
+        basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    ) -> dict[str, list[dict]]:
+        """Execute one batched parameterized one-hop query across frontier subjects."""
+        if not isinstance(subject_entity_ids, tuple):
+            raise InvalidRequestError("relation batch subject_entity_ids must be a tuple")
+        predicate = require_identifier(
+            predicate_id, "relation predicate_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES
+        )
+        if not isinstance(include_historical, bool):
+            raise InvalidRequestError("relation include_historical must be a boolean")
+        row_limit = projection_int(limit, "relation one-hop limit", 1, MAX_RELATION_PLAN_ROWS)
+        subjects = tuple(
+            dict.fromkeys(
+                require_identifier(value, "relation subject_entity_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES)
+                for value in subject_entity_ids
+            )
+        )
+        if not subjects:
+            result: dict[str, list[dict]] = {}
+            return result
+        batch_limit = min(MAX_GRAPH_READ_ROWS, max(row_limit, len(subjects) * row_limit))
+        rows = self.execute(
+            RELATION_ONE_HOP_BATCH_QUERY,
+            {
+                "subject_entity_ids": list(subjects),
+                "predicate_id": predicate,
+                "include_historical": include_historical,
+                "limit": batch_limit,
+                **assertion_basis_parameters(basis_window),
+            },
+        )
+        decoded = decode_relation_projection_rows(rows, batch_limit)
+        grouped: dict[str, list[dict]] = {subject: [] for subject in subjects}
+        for item in decoded:
+            subject_id = item.get("projection", {}).get("subject_entity_id", "")
+            if subject_id in grouped and len(grouped.get(subject_id, [])) < row_limit:
+                grouped.get(subject_id, []).append(item)
+        result = grouped
+        return result
+
+    def revalidated_relation_one_hop(
+        self,
+        subject_entity_id: str,
+        predicate_id: str,
+        *,
+        limit: int = MAX_RELATION_PLAN_ROWS,
+        include_historical: bool = False,
+        basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    ) -> dict:
+        """Read one-hop Propositions alongside canonical subject and Predicate labels in one query."""
+        subject = require_identifier(
+            subject_entity_id, "relation subject_entity_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES
+        )
+        predicate = require_identifier(
+            predicate_id, "relation predicate_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES
+        )
+        if not isinstance(include_historical, bool):
+            raise InvalidRequestError("relation include_historical must be a boolean")
+        row_limit = projection_int(limit, "relation one-hop limit", 1, MAX_RELATION_PLAN_ROWS)
+        rows = self.execute(
+            REVALIDATED_RELATION_ONE_HOP_QUERY,
+            {
+                "subject_entity_id": subject,
+                "predicate_id": predicate,
+                "include_historical": include_historical,
+                "limit": row_limit,
+                **assertion_basis_parameters(basis_window),
+            },
+        )
+        if not isinstance(rows, list) or len(rows) > row_limit:
+            raise InvalidRequestError("relation one-hop query returned an invalid collection")
+        subject_label = ""
+        predicate_label = ""
+        stripped_rows: list[dict] = []
+        for row in rows:
+            if not isinstance(row, Mapping) or set(row) != REVALIDATED_RELATION_ONE_HOP_FIELDS:
+                raise InvalidRequestError("relation revalidation row has invalid fields")
+            subject_label = require_text(
+                row.get("subject_label", ""), "canonical entity primary label", MAX_RELATION_LABEL_BYTES, allow_empty=False
+            )
+            predicate_label = require_text(
+                row.get("predicate_label", ""), "canonical Predicate primary label", MAX_RELATION_LABEL_BYTES, allow_empty=False
+            )
+            stripped_rows.append({field: item for field, item in row.items() if field in RELATION_ONE_HOP_RESULT_FIELDS})
+        decoded = decode_relation_projection_rows(stripped_rows, row_limit)
+        result = {"rows": decoded, "subject_label": subject_label, "predicate_label": predicate_label}
         return result
 
 

@@ -30,6 +30,8 @@ from engram.text import is_known_word, verb_only_word
 
 LOGGER = getLogger(__name__)
 
+SPEAKER_HEARER_POSSESSIVES = {"my", "mine", "your", "yours", "our", "ours"}
+
 
 def span_is_proper_noun(text: str, surface: str, *, require_tag: bool = True) -> bool:
     """Return whether a capitalized span is a name rather than an ordinary verb.
@@ -215,7 +217,13 @@ def extract_copula_fact(tokens: list[str], tagged: list[tuple[str, str]], origin
     # an embedded clause, not "subject is object".
     for index, (_, pos) in enumerate(tagged[:copula_idx]):
         noun_like_ing_subject = index == 0 and copula_idx == 1 and pos == "VBG"
-        if (pos.startswith("VB") and not noun_like_ing_subject) or pos == "MD":
+        prenominal_participle = (
+            pos in {"VBG", "VBN"}
+            and index + 1 < copula_idx
+            and tagged[index + 1][1].startswith(("NN", "JJ"))
+            and not any(prior_pos.startswith("NN") for _, prior_pos in tagged[:index])
+        )
+        if (pos.startswith("VB") and not noun_like_ing_subject and not prenominal_participle) or pos == "MD":
             result = {}
             return result
 
@@ -237,18 +245,30 @@ def extract_copula_fact(tokens: list[str], tagged: list[tuple[str, str]], origin
         result = {}
         return result
 
-    # Guardrail: a pronoun or possessive anywhere in the subject means it is
-    # conversational reference, not the name of a thing -- "you all",
-    # "lol that", "sorry my typing", or a bare "that".
-    for word in subject_words:
-        if word.lower() in PRONOUNS or word.lower() in POSSESSIVE_PRONOUNS:
+    # Guardrail: speaker/hearer references or unresolved pronouns in the subject
+    # are conversational reference ("you all", "lol that", "sorry my typing",
+    # "His dog"), whereas a third-person possessive bound to an earlier noun in
+    # the same subject NP ("Earth and its moon") names a world referent.
+    subject_tagged = tagged[:copula_idx]
+    while subject_tagged and subject_tagged[0][0].lower() in ARTICLES:
+        subject_tagged = subject_tagged[1:]
+    seen_subject_noun = False
+    for word, pos in subject_tagged:
+        lowered = word.lower()
+        if lowered in PRONOUNS or lowered in SPEAKER_HEARER_POSSESSIVES:
             result = {}
             return result
+        if lowered in POSSESSIVE_PRONOUNS and not seen_subject_noun:
+            result = {}
+            return result
+        if pos.startswith("NN"):
+            seen_subject_noun = True
 
-    # Guardrail: a possessive in the object ("waht is your name") marks a
-    # personal exchange, not a world fact worth retrieval patterns.
+    # Guardrail: first- and second-person possessives in the object ("waht is your
+    # name", "The password is my birthday") mark a personal exchange, whereas
+    # third-person possessives ("famous for its craters") state world facts.
     for word in obj.split():
-        if word.lower() in POSSESSIVE_PRONOUNS:
+        if word.lower() in SPEAKER_HEARER_POSSESSIVES:
             result = {}
             return result
 

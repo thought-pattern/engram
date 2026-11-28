@@ -261,10 +261,10 @@ def test_mcp_protocol_exposes_no_disk_memory_parameters() -> None:
             finish_schema = contracts.get("engram_finish", {}).get("input_schema", {})
             assert sorted(start_schema.get("properties", {})) == [
                 "config_path",
+                "human_id",
                 "initial_bot_text",
                 "random_seed",
                 "random_seed_present",
-                "human_id",
             ]
             assert finish_schema.get("properties", {}) == {}
             started = tool_json(

@@ -298,6 +298,7 @@ def test_transport_neutral_structured_projection_caps_zero_row_query_attempts(mo
         "entity-0",
         "entity-1",
         "entity-2",
+        "query",
     )
 
 

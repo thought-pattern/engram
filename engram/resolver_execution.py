@@ -129,16 +129,6 @@ def bound_validated_resolver_result(result: dict, lease: dict) -> dict:
         marker = {"truncated": True}
         diagnostics = marker if encoded_size(dict(marker)) <= lease.get("max_diagnostic_bytes", 0) else {}
         exhausted.add("diagnostic_bytes")
-    accounting_ids = {candidate.get("statement_id", "") for candidate in candidates}
-    accounting = tuple(value for value in result.get("accounting", ()) if value.get("statement_id", "") in accounting_ids)
-    candidate_bytes = array_size(candidate_sizes) if candidate_sizes else 0
-    retained_evidence_sizes = [
-        *[size for values in candidate_evidence_sizes for size in values],
-        *evidence_sizes,
-        *proposition_evidence_sizes,
-    ]
-    evidence_bytes = array_size(retained_evidence_sizes) if retained_evidence_sizes else 0
-    diagnostic_bytes = encoded_size(dict(diagnostics)) if diagnostics else 0
     reported_graph_rows = current_consumption.get("graph_rows", 0)
     reported_vector_results = current_consumption.get("vector_results", 0)
     graph_rows = min(reported_graph_rows, lease.get("max_graph_rows", 0))
@@ -147,28 +137,49 @@ def bound_validated_resolver_result(result: dict, lease: dict) -> dict:
         exhausted.add("graph_rows")
     if vector_results < reported_vector_results:
         exhausted.add("vector_results")
-    estimated_memory = max(
-        candidate_bytes
-        + (array_size(evidence_sizes) if evidence_sizes else 0)
-        + (array_size(proposition_evidence_sizes) if proposition_evidence_sizes else 0)
-        + diagnostic_bytes,
-        current_consumption.get("working_memory_bytes", 0),
-    )
-    if estimated_memory > lease.get("max_working_memory_bytes", 0):
+    max_working_memory_bytes = lease.get("max_working_memory_bytes", 0)
+    reported_working_memory = current_consumption.get("working_memory_bytes", 0)
+    if reported_working_memory > max_working_memory_bytes:
         exhausted.add("working_memory_bytes")
-        candidates = []
-        evidence = []
-        proposition_evidence = []
-        candidate_sizes = []
-        candidate_evidence_sizes = []
-        evidence_sizes = []
-        proposition_evidence_sizes = []
-        accounting = ()
-        diagnostics = {}
-        candidate_bytes = 0
-        evidence_bytes = 0
-        diagnostic_bytes = 0
-    working_memory = min(estimated_memory, lease.get("max_working_memory_bytes", 0))
+
+    def retained_memory_bytes() -> int:
+        total = (
+            (array_size(candidate_sizes) if candidate_sizes else 0)
+            + (array_size(evidence_sizes) if evidence_sizes else 0)
+            + (array_size(proposition_evidence_sizes) if proposition_evidence_sizes else 0)
+            + (encoded_size(dict(diagnostics)) if diagnostics else 0)
+        )
+        return total
+
+    if retained_memory_bytes() > max_working_memory_bytes:
+        exhausted.add("working_memory_bytes")
+        if diagnostics:
+            marker = {"truncated": True}
+            diagnostics = marker if encoded_size(dict(marker)) <= lease.get("max_diagnostic_bytes", 0) else {}
+            if retained_memory_bytes() > max_working_memory_bytes:
+                diagnostics = {}
+        while proposition_evidence and retained_memory_bytes() > max_working_memory_bytes:
+            proposition_evidence.pop()
+            proposition_evidence_sizes.pop()
+        while evidence and retained_memory_bytes() > max_working_memory_bytes:
+            evidence.pop()
+            evidence_sizes.pop()
+        while candidates and retained_memory_bytes() > max_working_memory_bytes:
+            candidates.pop()
+            candidate_sizes.pop()
+            candidate_evidence_sizes.pop()
+
+    accounting_ids = {candidate.get("statement_id", "") for candidate in candidates}
+    accounting = tuple(value for value in result.get("accounting", ()) if value.get("statement_id", "") in accounting_ids)
+    retained_evidence_sizes = [
+        *[size for values in candidate_evidence_sizes for size in values],
+        *evidence_sizes,
+        *proposition_evidence_sizes,
+    ]
+    evidence_bytes = array_size(retained_evidence_sizes) if retained_evidence_sizes else 0
+    diagnostic_bytes = encoded_size(dict(diagnostics)) if diagnostics else 0
+    estimated_memory = max(retained_memory_bytes(), reported_working_memory)
+    working_memory = min(estimated_memory, max_working_memory_bytes)
     consumption = budget_consumption(
         elapsed_ns=current_consumption.get("elapsed_ns", 0),
         resolvers=1,

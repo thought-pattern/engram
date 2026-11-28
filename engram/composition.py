@@ -30,6 +30,14 @@ from engram.constants_service import MAX_REQUEST_BYTES
 from engram.errors import InvalidRequestError, failure_origin
 from engram.evidence import validate_proposition_eligibility_decision
 from engram.graph import validate_relation_proposition_projection
+from engram.graph_recall import (
+    close_by_id_projection_batch,
+    close_predicate_surface_batch,
+    close_relation_one_hop_batch,
+    open_by_id_projection_batch,
+    open_predicate_surface_batch,
+    open_relation_one_hop_batch,
+)
 from engram.relation import canonical_resolution, validate_canonical_resolution
 from engram.resolution_frame import validate_query_frame
 from engram.validation import require_identifier, require_text
@@ -467,7 +475,7 @@ def bounded_predicate_surfaces(text: object, excluded_words: object = ()) -> tup
         if value not in seen:
             seen.add(value)
             unique.append(value)
-    result = tuple(unique[:12])
+    result = tuple(unique)
     return result
 
 
@@ -483,38 +491,49 @@ def resolve_composition_predicates(
     if not callable(lookup) or not callable(cooperative_check):
         raise InvalidRequestError("composition Predicate resolver dependencies must be callable")
     excluded = tuple(value.casefold() for value in TOKEN.findall(subject.get("primary_label", "")))
+    surfaces = bounded_predicate_surfaces(current.get("resolved_text", ""), excluded)
+    unique_surfaces = tuple(dict.fromkeys(surface for _, surface in surfaces))
+    surface_cache: dict[str, list] = {}
     matches: dict[tuple[str, int], tuple[str, ExpectedObjectType, str]] = {}
-    for position, surface in bounded_predicate_surfaces(current.get("resolved_text", ""), excluded):
-        cooperative_check()
-        rows = lookup(surface, limit=2, cooperative_check=cooperative_check)
-        # A lookup row lacking a required field is a malformed collection, refused before any field is read.
-        if (
-            not isinstance(rows, list)
-            or len(rows) > 2
-            or not all(isinstance(row, dict) and COMPOSITION_PREDICATE_ROW_FIELDS.issubset(row) for row in rows)
-        ):
-            raise InvalidRequestError("composition Predicate lookup returned an invalid collection")
-        if len({row.get("canonical_id", "") for row in rows}) > 1:
-            raise InvalidRequestError(CompositionReason.IDENTITY_AMBIGUOUS.value)
-        for row in rows:
-            canonical_id = require_identifier(
-                row.get("canonical_id", ""), "composition Predicate canonical_id", maximum_bytes=MAX_COMPOSITION_TEXT_BYTES
-            )
-            label = require_text(
-                row.get("primary_label", ""), "composition Predicate primary_label", maximum_bytes=MAX_COMPOSITION_TEXT_BYTES
-            )
-            object_type = row.get("object_type", ExpectedObjectType.UNKNOWN)
-            if not isinstance(object_type, ExpectedObjectType):
-                raise InvalidRequestError("composition Predicate object_type is unsupported")
-            match_key = (canonical_id, position)
-            prior = matches.get(match_key, ())
-            candidate = (label, object_type, surface)
-            if prior and prior[:2] != candidate[:2]:
+    batch_token = open_predicate_surface_batch(unique_surfaces, limit=2)
+    try:
+        for position, surface in surfaces:
+            cooperative_check()
+            if surface in surface_cache:
+                rows = surface_cache.get(surface, [])
+            else:
+                rows = lookup(surface, limit=2, cooperative_check=cooperative_check)
+                # A lookup row lacking a required field is a malformed collection, refused before any field is read.
+                if (
+                    not isinstance(rows, list)
+                    or len(rows) > 2
+                    or not all(isinstance(row, dict) and COMPOSITION_PREDICATE_ROW_FIELDS.issubset(row) for row in rows)
+                ):
+                    raise InvalidRequestError("composition Predicate lookup returned an invalid collection")
+                if len({row.get("canonical_id", "") for row in rows}) > 1:
+                    raise InvalidRequestError(CompositionReason.IDENTITY_AMBIGUOUS.value)
+                surface_cache[surface] = rows
+            for row in rows:
+                canonical_id = require_identifier(
+                    row.get("canonical_id", ""), "composition Predicate canonical_id", maximum_bytes=MAX_COMPOSITION_TEXT_BYTES
+                )
+                label = require_text(
+                    row.get("primary_label", ""), "composition Predicate primary_label", maximum_bytes=MAX_COMPOSITION_TEXT_BYTES
+                )
+                object_type = row.get("object_type", ExpectedObjectType.UNKNOWN)
+                if not isinstance(object_type, ExpectedObjectType):
+                    raise InvalidRequestError("composition Predicate object_type is unsupported")
+                match_key = (canonical_id, position)
+                prior = matches.get(match_key, ())
+                candidate = (label, object_type, surface)
+                if prior and prior[:2] != candidate[:2]:
+                    raise InvalidRequestError(CompositionReason.IDENTITY_AMBIGUOUS.value)
+                if not prior or (-len(surface), surface) < (-len(prior[2]), prior[2]):
+                    matches[match_key] = candidate
+            if len(matches) > MAX_COMPOSITION_HOPS:
                 raise InvalidRequestError(CompositionReason.IDENTITY_AMBIGUOUS.value)
-            if not prior or (-len(surface), surface) < (-len(prior[2]), prior[2]):
-                matches[match_key] = candidate
-        if len(matches) > MAX_COMPOSITION_HOPS:
-            raise InvalidRequestError(CompositionReason.IDENTITY_AMBIGUOUS.value)
+    finally:
+        close_predicate_surface_batch(batch_token)
     cooperative_check()
     if len(matches) != MAX_COMPOSITION_HOPS:
         raise InvalidRequestError(CompositionReason.IDENTITY_MISS.value)
@@ -653,117 +672,134 @@ def execute_composition_plan(
             step_max_candidates = step.get("max_candidates", 0)
             step_predicate_id = step.get("predicate_id", "")
             next_states: list[dict] = []
-            for state in states:
-                cooperative_check()
-                # Every state is built in this function with the same five fields.
-                state_entity_id = state.get("entity_id", "")
-                state_path = state.get("path", ())
-                state_history = state.get("entity_history", ())
-                state_advanced = False
-                remaining = max_rows - graph_rows
-                if remaining <= 0:
-                    truncated = True
-                    branch_truncated = True
-                    reasons.add(CompositionReason.ROW_LIMIT)
-                    if state_path:
-                        partial_paths.append(state_path)
-                    continue
-                sentinel_limit = step_max_candidates + 1
-                query_limit = min(sentinel_limit, remaining)
-                try:
-                    raw_rows = query(state_entity_id, step_predicate_id, query_limit)
-                except (RuntimeError, ValueError) as err:
-                    # A graph failure or a malformed boundary collection becomes partial dependency
-                    # evidence. Cancellation, the request's working-memory budget and programming
-                    # errors are not caught and belong to the caller.
-                    logger.warning("Composition graph step failed (%s)", failure_origin(err))
-                    branch_failed = True
-                    reasons.add(CompositionReason.DEPENDENCY_FAILED)
-                    if state_path:
-                        partial_paths.append(state_path)
-                    continue
-                if not isinstance(raw_rows, list) or len(raw_rows) > query_limit:
-                    raise InvalidRequestError("composition query returned an invalid collection")
-                graph_rows += len(raw_rows)
-                # validate_relation_proposition_projection enforces the exact relation and projection field sets.
-                rows = [validate_relation_proposition_projection(value) for value in raw_rows]
-                rows.sort(key=lambda value: value.get("projection", {}).get("proposition_id", ""))
-                if len(rows) == sentinel_limit:
-                    truncated = True
-                    branch_truncated = True
-                    reasons.add(CompositionReason.CANDIDATE_LIMIT)
-                    rows = rows[:step_max_candidates]
-                elif query_limit < sentinel_limit and len(rows) == query_limit:
-                    truncated = True
-                    branch_truncated = True
-                    reasons.add(CompositionReason.ROW_LIMIT)
-                for item in rows:
+            step_subjects = tuple(dict.fromkeys(state.get("entity_id", "") for state in states if state.get("entity_id", "")))
+            discovered_prop_ids: list[str] = []
+            hop_token = open_relation_one_hop_batch(
+                step_subjects,
+                step_predicate_id,
+                row_limit=step_max_candidates + 1,
+                discovered_proposition_ids=discovered_prop_ids,
+            )
+            reval_token = open_by_id_projection_batch(discovered_prop_ids)
+            try:
+                for state in states:
                     cooperative_check()
-                    projection = item.get("projection", {})
-                    if (
-                        projection.get("subject_entity_id", "") != state_entity_id
-                        or projection.get("predicate_id", "") != step_predicate_id
-                    ):
-                        raise InvalidRequestError("composition query returned a Proposition outside the requested binding")
-                    initial = validate_proposition_eligibility_decision(evaluate(projection))
-                    if not initial.get("eligible", False):
-                        continue
-                    if graph_rows >= max_rows:
+                    # Every state is built in this function with the same five fields.
+                    state_entity_id = state.get("entity_id", "")
+                    state_path = state.get("path", ())
+                    state_history = state.get("entity_history", ())
+                    state_advanced = False
+                    remaining = max_rows - graph_rows
+                    if remaining <= 0:
                         truncated = True
                         branch_truncated = True
                         reasons.add(CompositionReason.ROW_LIMIT)
                         if state_path:
                             partial_paths.append(state_path)
-                        break
-                    decision = validate_proposition_eligibility_decision(revalidate(projection))
-                    graph_rows += 1
-                    if not decision.get("eligible", False) or not decision.get("revalidated", False):
-                        if decision.get("reason", "") == PropositionEligibilityReason.REVALIDATION_UNAVAILABLE:
-                            branch_failed = True
-                            reasons.add(CompositionReason.DEPENDENCY_FAILED)
                         continue
-                    expected = step.get("expected_object_type", ExpectedObjectType.UNKNOWN)
-                    item_type = item.get("object_type", ExpectedObjectType.UNKNOWN)
-                    if expected != ExpectedObjectType.UNKNOWN and item_type != expected:
-                        if item_type == ExpectedObjectType.UNKNOWN:
-                            branch_type_unavailable = True
-                            reasons.add(CompositionReason.TYPE_UNAVAILABLE)
-                        else:
-                            reasons.add(CompositionReason.TYPE_MISMATCH)
-                        continue
-                    object_id = projection.get("object_entity_id", "")
-                    if object_id in state_history:
-                        # The pruned path is a real graph path whose terminal value is dropped, so
-                        # absence, counts and terminal sets over this branch are no longer exhaustive.
-                        branch_cycle = True
-                        reasons.add(CompositionReason.CYCLE)
+                    sentinel_limit = step_max_candidates + 1
+                    query_limit = min(sentinel_limit, remaining)
+                    try:
+                        raw_rows = query(state_entity_id, step_predicate_id, query_limit)
+                    except (RuntimeError, ValueError) as err:
+                        # A graph failure or a malformed boundary collection becomes partial dependency
+                        # evidence. Cancellation, the request's working-memory budget and programming
+                        # errors are not caught and belong to the caller.
+                        logger.warning("Composition graph step failed (%s)", failure_origin(err))
+                        branch_failed = True
+                        reasons.add(CompositionReason.DEPENDENCY_FAILED)
                         if state_path:
                             partial_paths.append(state_path)
                         continue
-                    entry: dict = {
-                        "step": step,
-                        "proposition": item,
-                        "decision": decision,
-                    }
-                    path = (*state_path, entry)
-                    if len(path) > max_path_propositions:
+                    if not isinstance(raw_rows, list) or len(raw_rows) > query_limit:
+                        raise InvalidRequestError("composition query returned an invalid collection")
+                    graph_rows += len(raw_rows)
+                    # validate_relation_proposition_projection enforces the exact relation and projection field sets.
+                    rows = [validate_relation_proposition_projection(value) for value in raw_rows]
+                    rows.sort(key=lambda value: value.get("projection", {}).get("proposition_id", ""))
+                    if len(rows) == sentinel_limit:
                         truncated = True
                         branch_truncated = True
-                        reasons.add(CompositionReason.PATH_LIMIT)
-                        partial_paths.append(state_path)
-                        continue
-                    next_states.append(
-                        {
-                            "entity_id": object_id,
-                            "entity_label": item.get("object_label", ""),
-                            "entity_type": item_type,
-                            "entity_history": (*state_history, object_id),
-                            "path": path,
+                        reasons.add(CompositionReason.CANDIDATE_LIMIT)
+                        rows = rows[:step_max_candidates]
+                    elif query_limit < sentinel_limit and len(rows) == query_limit:
+                        truncated = True
+                        branch_truncated = True
+                        reasons.add(CompositionReason.ROW_LIMIT)
+                    for item in rows:
+                        prop_id = item.get("projection", {}).get("proposition_id", "")
+                        if prop_id:
+                            discovered_prop_ids.append(prop_id)
+                    for item in rows:
+                        cooperative_check()
+                        projection = item.get("projection", {})
+                        if (
+                            projection.get("subject_entity_id", "") != state_entity_id
+                            or projection.get("predicate_id", "") != step_predicate_id
+                        ):
+                            raise InvalidRequestError("composition query returned a Proposition outside the requested binding")
+                        initial = validate_proposition_eligibility_decision(evaluate(projection))
+                        if not initial.get("eligible", False):
+                            continue
+                        if graph_rows >= max_rows:
+                            truncated = True
+                            branch_truncated = True
+                            reasons.add(CompositionReason.ROW_LIMIT)
+                            if state_path:
+                                partial_paths.append(state_path)
+                            break
+                        decision = validate_proposition_eligibility_decision(revalidate(projection))
+                        graph_rows += 1
+                        if not decision.get("eligible", False) or not decision.get("revalidated", False):
+                            if decision.get("reason", "") == PropositionEligibilityReason.REVALIDATION_UNAVAILABLE:
+                                branch_failed = True
+                                reasons.add(CompositionReason.DEPENDENCY_FAILED)
+                            continue
+                        expected = step.get("expected_object_type", ExpectedObjectType.UNKNOWN)
+                        item_type = item.get("object_type", ExpectedObjectType.UNKNOWN)
+                        if expected != ExpectedObjectType.UNKNOWN and item_type != expected:
+                            if item_type == ExpectedObjectType.UNKNOWN:
+                                branch_type_unavailable = True
+                                reasons.add(CompositionReason.TYPE_UNAVAILABLE)
+                            else:
+                                reasons.add(CompositionReason.TYPE_MISMATCH)
+                            continue
+                        object_id = projection.get("object_entity_id", "")
+                        if object_id in state_history:
+                            # The pruned path is a real graph path whose terminal value is dropped, so
+                            # absence, counts and terminal sets over this branch are no longer exhaustive.
+                            branch_cycle = True
+                            reasons.add(CompositionReason.CYCLE)
+                            if state_path:
+                                partial_paths.append(state_path)
+                            continue
+                        entry: dict = {
+                            "step": step,
+                            "proposition": item,
+                            "decision": decision,
                         }
-                    )
-                    state_advanced = True
-                if not state_advanced and state_path:
-                    partial_paths.append(state_path)
+                        path = (*state_path, entry)
+                        if len(path) > max_path_propositions:
+                            truncated = True
+                            branch_truncated = True
+                            reasons.add(CompositionReason.PATH_LIMIT)
+                            partial_paths.append(state_path)
+                            continue
+                        next_states.append(
+                            {
+                                "entity_id": object_id,
+                                "entity_label": item.get("object_label", ""),
+                                "entity_type": item_type,
+                                "entity_history": (*state_history, object_id),
+                                "path": path,
+                            }
+                        )
+                        state_advanced = True
+                    if not state_advanced and state_path:
+                        partial_paths.append(state_path)
+            finally:
+                close_by_id_projection_batch(reval_token)
+                close_relation_one_hop_batch(hop_token)
             states = next_states
             if not states:
                 break

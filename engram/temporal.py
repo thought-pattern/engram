@@ -28,6 +28,16 @@ SYSTEM_AXIS_RE = re_compile(r"\b(?:system\s+time|transaction\s+time|as\s+(?:know
 WHITESPACE_CONTROL_RE = re_compile(r"[\t\n\r\v\f]")
 YEAR_PRECEDING_RE = re_compile(r"\byear\s+$", IGNORECASE)
 PRECEDING_WORD_RE = re_compile(r"([^\W\d_]+)\s*-?\s*$")
+PREDICATIVE_CURRENT_PRECEDING_RE = re_compile(
+    r"\b(?:is|are|was|were|be|been|being|am|stays?|stayed|remains?|remained|seems?|seemed|appears?|appeared|becomes?|became)"
+    r"(?:\s+(?:not|n't|still|no\s+longer|already|yet|fully|completely|entirely|most|more|very|quite))?\s+$",
+    IGNORECASE,
+)
+INVERTED_COPULA_LEAD_RE = re_compile(r"(?:^|[?;:,])\s*(?:is|are|was|were)\s+\S", IGNORECASE)
+NOUN_DETERMINER_OR_PREP_PRECEDING = {
+    "a", "an", "the", "this", "that", "these", "those", "any", "some", "no", "each", "every",
+    "of", "in", "into", "to", "for", "from", "with", "without", "by", "against", "under", "over", "through",
+}  # fmt: skip
 IMMEDIATE_FOLLOWING_WORD_RE = re_compile(r"\s+([^\W\d_]+)")
 # A bare four-digit number is a year only in this range and when no unit or
 # technical count word follows it: "in 1500 byte frames" and "after 2000
@@ -262,14 +272,20 @@ def is_temporal_current(text: str, match: re_Match[str]) -> bool:
     matched_word = match.group(0).casefold()
     if matched_word != "current":
         return True
-    preceding = PRECEDING_WORD_RE.search(text[: match.start()])
+    prefix = text[: match.start()]
+    preceding = PRECEDING_WORD_RE.search(prefix)
     if preceding and preceding.group(1).casefold() in NON_TEMPORAL_CURRENT_MODIFIERS:
         return False
     following = IMMEDIATE_FOLLOWING_WORD_RE.match(text, match.end())
-    if not following:
-        return False
-    next_word = following.group(1).casefold()
-    result = next_word not in NON_NOUN_FOLLOWERS
+    if following and following.group(1).casefold() not in NON_NOUN_FOLLOWERS:
+        return True
+    if PREDICATIVE_CURRENT_PRECEDING_RE.search(prefix):
+        return True
+    prev_word = preceding.group(1).casefold() if preceding else ""
+    clause_end = not following or following.group(1).casefold() in {"or", "and", "right", "now", "today", "at"}
+    result = bool(
+        prev_word and prev_word not in NOUN_DETERMINER_OR_PREP_PRECEDING and clause_end and INVERTED_COPULA_LEAD_RE.search(prefix)
+    )
     return result
 
 
