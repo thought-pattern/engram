@@ -324,9 +324,12 @@ class FeedbackStore:
                 self.internal_policy_suppressions[suppression_key] = freeze_feedback_record(
                     policy_suppression(*suppression_key, selected_observed_at)
                 )
-        elif outcome == FeedbackOutcome.ACCEPTED and existing_suppression:
-            if utc_datetime(observed_at) > utc_datetime(existing_suppression.get("observed_at", "")):
-                self.internal_policy_suppressions.pop(suppression_key, {})
+        elif (
+            outcome == FeedbackOutcome.ACCEPTED
+            and existing_suppression
+            and utc_datetime(observed_at) > utc_datetime(existing_suppression.get("observed_at", ""))
+        ):
+            self.internal_policy_suppressions.pop(suppression_key, {})
         if outcome == FeedbackOutcome.REJECTED_STALE:
             exclusion = stale_exclusion(
                 observation.get("statement_id", ""),
