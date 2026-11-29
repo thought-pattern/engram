@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 from functools import partial as functools_partial
 from hashlib import sha256 as hashlib_sha256
-from itertools import batched as itertools_batched
+from itertools import batched as itertools_batched, islice as itertools_islice
 from logging import getLogger as logging_getLogger
 from math import isfinite as math_isfinite, sqrt as math_sqrt
 from pathlib import Path
@@ -422,13 +422,17 @@ class StandaloneSemanticRetriever:
             }
             return result
 
-        selected_pairs: list[tuple[dict, dict]] = []
+        # The budget pass counts and sizes the representations it will scan without
+        # retaining them. The scan derives them again one batch at a time, so request
+        # memory is the query, one batch, and the retained shortlist however large the
+        # scope is.
+        corpus_record_count = 0
         largest_record_working_bytes = 0
         max_records_limit = settings.get("max_records", 0)
         max_scan_limit = settings.get("max_scan_records", 0)
-        seen_records = 0
-        for artifact, spec in scoped_representation_specs(artifacts, normalized_scope, settings, trusted_artifacts):
-            seen_records += 1
+        for seen_records, (_, spec) in enumerate(
+            scoped_representation_specs(artifacts, normalized_scope, settings, trusted_artifacts), start=1
+        ):
             if seen_records > max_records_limit:
                 result = {
                     "complete": False,
@@ -440,14 +444,11 @@ class StandaloneSemanticRetriever:
                 return result
             if callable(cooperative_check) and seen_records % 64 == 1:
                 cooperative_check()
-            if len(selected_pairs) >= max_scan_limit:
-                if max_scan_limit <= max_records_limit:
-                    break
-                continue
+            if corpus_record_count >= max_scan_limit:
+                break
+            corpus_record_count += 1
             record_working_bytes = semantic_record_working_bytes(spec, dimension)
             largest_record_working_bytes = max(largest_record_working_bytes, record_working_bytes)
-            selected_pairs.append((artifact, spec))
-        corpus_record_count = len(selected_pairs)
         if not corpus_record_count:
             result = {
                 "complete": True,
@@ -482,7 +483,10 @@ class StandaloneSemanticRetriever:
         scanned_records = 0
         peak_working_memory = query_memory
         min_similarity = settings.get("min_similarity", 0.0)
-        for pair_batch in itertools_batched(selected_pairs, batch_capacity):
+        scan_pairs = itertools_islice(
+            scoped_representation_specs(artifacts, normalized_scope, settings, trusted_artifacts), corpus_record_count
+        )
+        for pair_batch in itertools_batched(scan_pairs, batch_capacity):
             batch_working_bytes = sum(semantic_record_working_bytes(spec, dimension) for _, spec in pair_batch)
             records = self.cached_records(pair_batch)
             peak_working_memory = max(
