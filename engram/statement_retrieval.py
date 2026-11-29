@@ -8,6 +8,8 @@ the same name.
 
 from copy import deepcopy
 from heapq import heappush as heapq_heappush, heapreplace as heapq_heapreplace
+from threading import Lock as threading_Lock
+from weakref import WeakKeyDictionary
 
 from engram import sessions as sessions_mod
 from engram.constants_language import MAX_SPELL_EDIT_DISTANCE, MIN_SPELL_TOKEN_LENGTH
@@ -16,7 +18,60 @@ from engram.resources import estimate_working_bytes, require_working_memory, run
 from engram.scoring import score_statement_components
 from engram.statement_store import visible_to
 from engram.substitutions import expand_contractions, get_all_input_subs
-from engram.text import correct_spelling, expand_query, expand_with_synonyms, get_synonyms, normalize
+from engram.text import correct_spelling, expand_query, expand_with_synonyms, get_synonyms, is_known_word, normalize
+
+SPELL_INDEX_LOCK = threading_Lock()
+SPELL_INDEX_BY_ENGRAM: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def spell_vocabulary_buckets(engram) -> dict:
+    """Return length-bucketed shared and owner-specific keyword snapshots for spell correction."""
+    with SPELL_INDEX_LOCK:
+        cached = SPELL_INDEX_BY_ENGRAM.get(engram, {})
+    with engram.keyword_lock:
+        current_stamp = (
+            getattr(engram, "next_statement_sequence", 0),
+            getattr(engram, "eviction_count", 0),
+            len(engram.keywords),
+            len(engram.statement_by_id),
+        )
+    if cached and cached.get("stamp", ()) == current_stamp:
+        return cached
+    shared_lists: dict[int, list[str]] = {}
+    owner_lists: dict[tuple[str, int], list[str]] = {}
+    with engram.statement_lock, engram.keyword_lock:
+        stamp = (
+            getattr(engram, "next_statement_sequence", 0),
+            getattr(engram, "eviction_count", 0),
+            len(engram.keywords),
+            len(engram.statement_by_id),
+        )
+        for word, keyword_entry in engram.keywords.items():
+            word_length = len(word)
+            has_shared = False
+            owners: set[str] = set()
+            for statement_id in keyword_entry.get("statement_ids", set()):
+                statement_value = engram.statement_by_id.get(statement_id, {})
+                if not statement_value:
+                    continue
+                statement_owner = statement_value.get("introduced_by_human_id", "")
+                if not statement_owner:
+                    has_shared = True
+                else:
+                    owners.add(statement_owner)
+            if has_shared:
+                shared_lists.setdefault(word_length, []).append(word)
+            else:
+                for statement_owner in owners:
+                    owner_lists.setdefault((statement_owner, word_length), []).append(word)
+    built = {
+        "stamp": stamp,
+        "shared": {length: tuple(words) for length, words in shared_lists.items()},
+        "owned": {key: tuple(words) for key, words in owner_lists.items()},
+    }
+    with SPELL_INDEX_LOCK:
+        SPELL_INDEX_BY_ENGRAM[engram] = built
+    return built
 
 
 def query_candidates(
@@ -31,8 +86,8 @@ def query_candidates(
     """Discover lexical candidates without accounting or session mutation.
 
     Candidates are the statements visible to ``owner`` (``visible_to``):
-    shared statements, plus that person's own facts when ``owner`` names a
-    person. Spelling correction draws only on their words. Recency is
+    shared statements, plus that human's own facts when ``owner`` names a
+    human. Spelling correction draws only on their words. Recency is
     scored against one read of the Engram clock for the whole call.
     """
     if not isinstance(owner, str):
@@ -51,31 +106,39 @@ def query_candidates(
     retained_bytes = 0
     phrase_keywords_enabled = bool(engram.config.get("use_phrase_keywords", False))
     if engram.config.get("use_spell_correction", False):
-        # Correction can consult only store words within the largest edit
-        # distance of a correctable token's length, so only that view is
-        # copied, and it is charged to the request as it grows.
-        lengths = {
-            len(token) + offset
-            for token in normalized.split()
-            if len(token) >= MIN_SPELL_TOKEN_LENGTH
-            for offset in range(-MAX_SPELL_EDIT_DISTANCE, MAX_SPELL_EDIT_DISTANCE + 1)
-        }
+        # Only out-of-vocabulary tokens of sufficient length can be corrected, and
+        # correction consults only length-bucketed store words visible to ``owner``.
         vocabulary: set[str] = set()
         retained_bytes = estimate_working_bytes(vocabulary)
         require_working_memory(retained_bytes, max_working_memory_bytes)
-        with engram.statement_lock, engram.keyword_lock:
-            for word, keyword_entry in engram.keywords.items():
-                if len(word) not in lengths:
-                    continue
-                visible_word = any(
-                    visible_to(engram.statement_by_id.get(statement_id, {}), owner)
-                    for statement_id in keyword_entry.get("statement_ids", set())
-                )
-                if visible_word:
-                    retained_bytes += estimate_working_bytes(word)
-                    require_working_memory(retained_bytes, max_working_memory_bytes)
-                    vocabulary.add(word)
-        normalized = correct_spelling(normalized, vocabulary)
+        candidate_tokens = [
+            token for token in normalized.split() if len(token) >= MIN_SPELL_TOKEN_LENGTH and not is_known_word(token)
+        ]
+        if candidate_tokens:
+            lengths = sorted(
+                {
+                    len(token) + offset
+                    for token in candidate_tokens
+                    for offset in range(-MAX_SPELL_EDIT_DISTANCE, MAX_SPELL_EDIT_DISTANCE + 1)
+                    if len(token) + offset > 0
+                }
+            )
+            buckets = spell_vocabulary_buckets(engram)
+            shared_buckets = buckets.get("shared", {})
+            owned_buckets = buckets.get("owned", {})
+            for length in lengths:
+                for word in shared_buckets.get(length, ()):
+                    if word not in vocabulary:
+                        retained_bytes += estimate_working_bytes(word)
+                        require_working_memory(retained_bytes, max_working_memory_bytes)
+                        vocabulary.add(word)
+                if owner:
+                    for word in owned_buckets.get((owner, length), ()):
+                        if word not in vocabulary:
+                            retained_bytes += estimate_working_bytes(word)
+                            require_working_memory(retained_bytes, max_working_memory_bytes)
+                            vocabulary.add(word)
+            normalized = correct_spelling(normalized, vocabulary)
 
     keywords = engram.internal_extract_keywords(normalized)
     if not keywords:
@@ -176,13 +239,15 @@ def query_candidates(
                     removed = heapq_heapreplace(scored, ranked)
                     scored_bytes += ranked_bytes - estimate_working_bytes(removed)
                 require_working_memory(retained_bytes + scored_bytes, max_working_memory_bytes)
-    scored.sort(key=lambda value: (value[0], value[1]), reverse=True)
+        scored.sort(key=lambda value: (value[0], value[1]), reverse=True)
+        isolated_matches = [(deepcopy(statement_value), score) for score, _, statement_value, _ in scored]
+        features = {statement_value.get("id", ""): components for _, _, statement_value, components in scored}
     run_cooperative_check(cooperative_check)
     result = {
-        "matches": [(statement_value, score) for score, _, statement_value, _ in scored],
+        "matches": isolated_matches,
         "keywords": keywords,
         "resolved_query": text,
-        "features": {statement_value.get("id", ""): components for _, _, statement_value, components in scored},
+        "features": features,
         "diagnostics": {
             "spelling_correction_applied": normalized != uncorrected,
             "phrase_keywords_enabled": phrase_keywords_enabled,
@@ -214,8 +279,8 @@ def query(
         record_candidates: Record query accounting for returned matches.
             Regulated proposal retrieval disables this until keyword and
             vector candidates have been merged.
-        owner: The person whose chat is asking. Their own facts are
-            candidates alongside shared statements; no other person's
+        owner: The human whose chat is asking. Their own facts are
+            candidates alongside shared statements; no other human's
             facts ever are. Empty retrieves shared statements only.
 
     Returns:
@@ -256,7 +321,10 @@ def query(
     with engram.statement_lock:
         if record_candidates:
             for statement_value, _ in matches:
-                record_statement_query(statement_value)
+                stored_statement = engram.statement_by_id.get(statement_value.get("id", ""), {})
+                if stored_statement:
+                    record_statement_query(stored_statement)
+                    statement_value["query_count"] = stored_statement.get("query_count", 0)
         # Callers receive isolated statements; the store's own records stay owned here.
         isolated_matches = [(deepcopy(statement_value), score) for statement_value, score in matches]
     result = {"matches": isolated_matches, "keywords": keywords, "resolved_query": discovery.get("resolved_query", "")}

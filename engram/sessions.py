@@ -10,7 +10,7 @@ and ``service``.
 
 from datetime import datetime, timedelta
 
-from engram.constants import DEFAULT_USER_ID, EARLIEST_UTC, SessionOverflow
+from engram.constants import DEFAULT_HUMAN_ID, EARLIEST_UTC, SessionOverflow
 from engram.errors import InvalidRequestError, ResourceExhaustedError, ResourceNotFoundError
 from engram.models import session, session_update_context
 
@@ -29,13 +29,24 @@ def require_session_lock(engram) -> None:
         raise RuntimeError("live session access requires holding session_lock")
 
 
-def normalize_user_id(user_id: str = "") -> str:
-    """Return the caller-owned user label, defaulting missing labels to "0"."""
-    if user_id == "":
-        return DEFAULT_USER_ID
-    if not isinstance(user_id, str):
-        raise InvalidRequestError("user_id must be a string")
-    return user_id
+def require_session_available(engram, session_id: str) -> None:
+    """Verify under ``session_lock`` that ``session_id`` exists or can be opened within ``max_sessions``."""
+    require_session_lock(engram)
+    if (
+        session_id not in engram.sessions
+        and len(engram.sessions) >= engram.config.get("max_sessions", 0)
+        and engram.config.get("session_overflow", SessionOverflow.REJECT) == SessionOverflow.REJECT
+    ):
+        raise SessionLimitExceededError("Maximum sessions reached")
+
+
+def normalize_human_id(human_id: str = "") -> str:
+    """Return the caller-owned human label, defaulting missing labels to "0"."""
+    if human_id == "":
+        return DEFAULT_HUMAN_ID
+    if not isinstance(human_id, str):
+        raise InvalidRequestError("human_id must be a string")
+    return human_id
 
 
 def start_session(engram, session_id: str = "", metadata=()) -> str:

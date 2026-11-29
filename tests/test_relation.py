@@ -564,7 +564,7 @@ def test_core_keeps_unique_graph_phrase_as_evidence_not_an_unsupported_answer() 
     result = core.resolve_request(
         "Where was Ada Lovelace born?",
         "relation-core-1",
-        user_id="sarah",
+        human_id="sarah",
         namespace="tenant-a",
         configured_resolvers=("structured_graph",),
     )
@@ -587,13 +587,13 @@ def test_fusion_suppresses_relation_phrase_if_current_proposition_changes_after_
     result = core.resolve_request(
         "Where was Ada Lovelace born?",
         "relation-toctou-1",
-        user_id="sarah",
+        human_id="sarah",
         namespace="tenant-a",
         configured_resolvers=("structured_graph",),
     )
 
     assert graph.current_reads == 2
-    assert result.get("outcome", ResolutionOutcome.MISS) == ResolutionOutcome.EVIDENCE
+    assert result.get("outcome", ResolutionOutcome.EVIDENCE) == ResolutionOutcome.MISS
     assert "response_candidates" in result
     assert result.get("response_candidates", ()) == ()
-    assert result.get("evidence_package", {}).get("retained_count", 0) == 1
+    assert result.get("evidence_package", {}).get("retained_count", -1) == 0

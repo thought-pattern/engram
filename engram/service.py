@@ -1,6 +1,6 @@
 """Transport-neutral application facade for Engram interfaces.
 
-``EngramCore`` owns the shared engine, user-bound conversation runtimes,
+``EngramCore`` owns the shared engine, human-bound conversation runtimes,
 and regulated in-memory response-cache transactions. Interfaces
 such as MCP and the CLI translate their inputs and outputs at the boundary;
 this module contains no transport-specific types or behavior.
@@ -178,7 +178,7 @@ class EngramCore:
         self.lock = threading_RLock()
         self.resolution_condition = threading_Condition(self.lock)
         self.active_resolution_request_ids: set[str] = set()
-        self.active_resolution_user_ids: set[str] = set()
+        self.active_resolution_human_ids: set[str] = set()
         self.active_graph_operations = 0
         self.internal_state = CoreState.RUNNING
         graph_client = self.engram.graph_client
@@ -237,31 +237,31 @@ class EngramCore:
         )
 
     @contextlib_contextmanager
-    def resolution_slot(self, request_id: str, user_id: str, cancellation_check: object = no_cancellation_check):
-        """Serialize retry identity and per-user context while permitting unrelated work.
+    def resolution_slot(self, request_id: str, human_id: str, cancellation_check: object = no_cancellation_check):
+        """Serialize retry identity and per-human context while permitting unrelated work.
 
         A slot spans one turn: a chat exchange or a resolution request. When
         it ends, a graph connection lost during the turn starts reconnecting.
-        A request queued behind another holder of its request ID or user checks
+        A request queued behind another holder of its request ID or human checks
         its caller's cancellation between bounded waits, so a cancelled caller
         leaves the queue without waiting for that holder to finish.
         """
         if not callable(cancellation_check):
             raise InvalidRequestError("cancellation_check must be callable")
         with self.resolution_condition:
-            while request_id in self.active_resolution_request_ids or user_id in self.active_resolution_user_ids:
+            while request_id in self.active_resolution_request_ids or human_id in self.active_resolution_human_ids:
                 self.require_running()
                 cancellation_check()
                 self.resolution_condition.wait(RESOLUTION_SLOT_CANCELLATION_POLL_SECONDS)
             self.require_running()
             self.active_resolution_request_ids.add(request_id)
-            self.active_resolution_user_ids.add(user_id)
+            self.active_resolution_human_ids.add(human_id)
         try:
             yield
         finally:
             with self.resolution_condition:
                 self.active_resolution_request_ids.discard(request_id)
-                self.active_resolution_user_ids.discard(user_id)
+                self.active_resolution_human_ids.discard(human_id)
                 self.resolution_condition.notify_all()
             self.reconnect_graph_after_turn()
 
@@ -333,7 +333,7 @@ class EngramCore:
         self.close()
 
     def status(self) -> dict:
-        """Return transport-neutral process lifecycle readiness without waiting for the core lock (D-1349).
+        """Return transport-neutral process lifecycle readiness without waiting for the core lock.
 
         When the lock is free the component readiness and the regulated-cache counts are read under it and kept. While
         another call holds it, as a chat turn does across its graph read, the status answers at once with the lifecycle,
@@ -365,6 +365,16 @@ class EngramCore:
         }
         return result
 
+    def ensure_resolution_context(self, record: dict) -> bool:
+        """Apply a cached resolution's contextual turn once candidacy feedback has succeeded."""
+        if record.get("contextual_applied", False):
+            return False
+        callback = record.get("contextual_callback", ())
+        if callable(callback):
+            callback()
+        record["contextual_applied"] = True
+        return True
+
     def cache_resolution(
         self,
         request_id: str,
@@ -373,6 +383,7 @@ class EngramCore:
         frame: dict,
         candidate_statement_ids: tuple[str, ...],
         candidacy_observations: tuple[dict, ...],
+        contextual_callback: object = (),
     ) -> dict:
         """Retain one public resolution result and its feedback references."""
         public_result = validate_resolution_result(result)
@@ -383,10 +394,13 @@ class EngramCore:
             "candidate_statement_ids": candidate_statement_ids,
             "candidacy_observations": candidacy_observations,
             "candidacy_applied": not candidacy_observations,
+            "contextual_callback": contextual_callback,
+            "contextual_applied": not callable(contextual_callback),
         }
         self.resolution_requests[request_id] = record
         if candidacy_observations:
             self.ensure_resolution_candidacy(request_id, record)
+        self.ensure_resolution_context(record)
         while len(self.resolution_requests) > MAX_TRANSIENT_RECORDS:
             evicted_request_id = next(iter(self.resolution_requests))
             self.resolution_requests.pop(evicted_request_id)
@@ -398,7 +412,7 @@ class EngramCore:
         """Return fixed-cardinality process metrics without request-scoped values, without waiting for the core lock.
 
         When the lock is free the regulated-cache counts are read under it and kept; while another call holds it they
-        are the counts last read under it (D-1349).
+        are the counts last read under it.
         """
         if not self.lock.acquire(blocking=False):
             result = self.published_telemetry()
@@ -417,6 +431,7 @@ class EngramCore:
             "misses": self.regulated_metrics.get("misses", 0),
             "accepted": self.regulated_metrics.get("accepted", 0),
             "learned_created": self.regulated_metrics.get("learned_created", 0),
+            "learned_replaced": self.regulated_metrics.get("learned_replaced", 0),
             "retired": self.regulated_metrics.get("retired", 0),
             "idempotent_retries": self.regulated_metrics.get("idempotent_retries", 0),
             "pending_proposals": sum(1 for record in self.proposals.values() if not record.get("resolution", {})),
@@ -506,7 +521,9 @@ class EngramCore:
     def reset_regulated_state(self) -> None:
         self.proposals: dict[str, dict] = {}
         self.proposal_requests: dict[str, str] = {}
+        self.inflight_proposals: dict[str, str] = {}
         self.learn_requests: dict[str, dict] = {}
+        self.supersede_requests: dict[str, dict] = {}
         self.retire_requests: dict[str, dict] = {}
         self.regulated_metrics = {
             "proposals": 0,
@@ -527,7 +544,7 @@ class EngramCore:
     def enforce_transient_bound(self) -> None:
         while len(self.proposals) > MAX_TRANSIENT_RECORDS:
             self.remove_proposal(next(iter(self.proposals)))
-        for records in (self.learn_requests, self.retire_requests):
+        for records in (self.learn_requests, self.supersede_requests, self.retire_requests):
             while len(records) > MAX_TRANSIENT_RECORDS:
                 records.pop(next(iter(records)))
 

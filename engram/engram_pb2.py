@@ -8,37 +8,53 @@ from google.protobuf.internal import builder as imported_builder
 
 DESCRIPTOR = imported_descriptor_pool.Default().AddSerializedFile(
     b"\n\x13engram/engram.proto\x12\x06engram\x1a\x1bgoogle/protobuf/e"
-    b'mpty.proto\x1a\x1cgoogle/protobuf/struct.proto"o\n\x18Star'
-    b"tConversationRequest\x12\x0f\n\x07user_id\x18\x01 \x01(\t\x12\x18\n\x10initial"
-    b"_bot_text\x18\x02 \x01(\t\x12\x18\n\x0brandom_seed\x18\x03 \x01(\x03H\x00\x88\x01\x01B\x0e\n\x0c_ra"
-    b'ndom_seed"H\n\x0bChatRequest\x12\x0f\n\x07user_id\x18\x01 \x01(\t\x12\x0c\n\x04tex'
-    b't\x18\x02 \x01(\t\x12\x1a\n\x12conversation_token\x18\x03 \x01(\t":\n\x0bUserReque'
-    b'st\x12\x0f\n\x07user_id\x18\x01 \x01(\t\x12\x1a\n\x12conversation_token\x18\x02 \x01(\t"'
-    b"4\n\x0eAddFactRequest\x12\x0c\n\x04text\x18\x01 \x01(\t\x12\x14\n\x0csource_label\x18"
-    b'\x02 \x01(\t"C\n\x13SetPredicateRequest\x12\x0f\n\x07user_id\x18\x01 \x01(\t\x12\x0c\n'
-    b'\x04name\x18\x02 \x01(\t\x12\r\n\x05value\x18\x03 \x01(\t"K\n\x13GetPredicateReques'
-    b"t\x12\x0f\n\x07user_id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x15\n\rdefault_valu"
-    b'e\x18\x03 \x01(\t""\n\x11PredicateResponse\x12\r\n\x05value\x18\x01 \x01(\t"\xe7\x01\n\x0e'
-    b"ProposeRequest\x12\x0f\n\x07request\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 "
-    b"\x01(\t\x12\x0f\n\x07user_id\x18\x03 \x01(\t\x12\x11\n\tnamespace\x18\x04 \x01(\t\x12\x1b\n\x13conte"
-    b"xt_fingerprint\x18\x05 \x01(\t\x12\x12\n\x05limit\x18\x06 \x01(\x05H\x00\x88\x01\x01\x122\n\x11requ"
-    b"ired_metadata\x18\x07 \x01(\x0b2\x17.google.protobuf.Struct\x12\x1d\n\x15"
-    b'required_source_label\x18\x08 \x01(\tB\x08\n\x06_limit"v\n\x0eResolve'
-    b"Request\x12\x13\n\x0bproposal_id\x18\x01 \x01(\t\x12)\n\x07outcome\x18\x02 \x01(\x0e2\x18."
-    b"engram.RegulatorOutcome\x12\x14\n\x0cstatement_id\x18\x03 \x01(\t\x12\x0e\n"
-    b'\x06reason\x18\x04 \x01(\t"\xcf\x01\n\x14LearnResponseRequest\x12\x0f\n\x07reques'
-    b"t\x18\x01 \x01(\t\x12\x10\n\x08response\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x0f\n"
-    b"\x07user_id\x18\x04 \x01(\t\x12\x11\n\tnamespace\x18\x05 \x01(\t\x12\x1b\n\x13context_fin"
-    b"gerprint\x18\x06 \x01(\t\x12\x14\n\x0csource_label\x18\x07 \x01(\t\x12)\n\x08metadata"
-    b'\x18\x08 \x01(\x0b2\x17.google.protobuf.Struct"Q\n\x15RetireRespons'
-    b"eRequest\x12\x14\n\x0cstatement_id\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\x12\x12"
-    b'\n\nrequest_id\x18\x03 \x01(\t"/\n\x19ResponsesBySupportRequest\x12'
-    b'\x12\n\nrecord_ids\x18\x01 \x03(\t"\xd9\x02\n\x16ResolveEvidenceRequest\x12\x0f'
-    b"\n\x07request\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 \x01(\t\x12\x0f\n\x07user_id\x18\x03"
-    b" \x01(\t\x12\x11\n\tnamespace\x18\x04 \x01(\t\x12\x1b\n\x13context_fingerprint\x18\x05"
-    b" \x01(\t\x12)\n\x08identity\x18\x06 \x01(\x0b2\x17.google.protobuf.Struct\x12"
-    b"2\n\x11required_metadata\x18\x07 \x01(\x0b2\x17.google.protobuf.Str"
-    b"uct\x12\x1d\n\x15required_source_label\x18\x08 \x01(\t\x12'\n\x06budget\x18\t \x01"
+    b'mpty.proto\x1a\x1cgoogle/protobuf/struct.proto"p\n\x18Star'
+    b"tConversationRequest\x12\x10\n\x08human_id\x18\x01 \x01(\t\x12\x18\n\x10initia"
+    b"l_bot_text\x18\x02 \x01(\t\x12\x18\n\x0brandom_seed\x18\x03 \x01(\x03H\x00\x88\x01\x01B\x0e\n\x0c_r"
+    b'andom_seed"I\n\x0bChatRequest\x12\x10\n\x08human_id\x18\x01 \x01(\t\x12\x0c\n\x04t'
+    b'ext\x18\x02 \x01(\t\x12\x1a\n\x12conversation_token\x18\x03 \x01(\t"<\n\x0cHumanRe'
+    b"quest\x12\x10\n\x08human_id\x18\x01 \x01(\t\x12\x1a\n\x12conversation_token\x18\x02 "
+    b'\x01(\t"\x84\x03\n\x12ConversationReport\x12\x12\n\nstarted_at\x18\x01 \x01(\t\x12\x13'
+    b"\n\x0bfinished_at\x18\x02 \x01(\t\x12\x10\n\x08human_id\x18\x03 \x01(\t\x12\x18\n\x10initial"
+    b"_bot_text\x18\x04 \x01(\t\x12\x13\n\x0brandom_seed\x18\x05 \x01(\x03\x12\x1b\n\x13random_s"
+    b"eed_present\x18\x06 \x01(\x08\x12(\n\x07summary\x18\x07 \x01(\x0b2\x17.google.prot"
+    b"obuf.Struct\x121\n\x10metrics_baseline\x18\x08 \x01(\x0b2\x17.google.p"
+    b"rotobuf.Struct\x12.\n\rmetrics_final\x18\t \x01(\x0b2\x17.google.p"
+    b"rotobuf.Struct\x12(\n\x07session\x18\n \x01(\x0b2\x17.google.protobu"
+    b"f.Struct\x120\n\x0flearned_dynamic\x18\x0b \x03(\x0b2\x17.google.proto"
+    b'buf.Struct"B\n\rMetadataEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12$\n\x05valu'
+    b'e\x18\x02 \x01(\x0b2\x15.engram.MetadataValue"5\n\x0cMetadataList\x12%'
+    b'\n\x06values\x18\x01 \x03(\x0b2\x15.engram.MetadataValue"5\n\x0bMetadat'
+    b'aMap\x12&\n\x07entries\x18\x01 \x03(\x0b2\x15.engram.MetadataEntry"\xc7\x01\n'
+    b"\rMetadataValue\x12\x14\n\nbool_value\x18\x01 \x01(\x08H\x00\x12\x13\n\tint_valu"
+    b"e\x18\x02 \x01(\x03H\x00\x12\x15\n\x0bfloat_value\x18\x03 \x01(\x01H\x00\x12\x16\n\x0cstring_value"
+    b"\x18\x04 \x01(\tH\x00\x12*\n\nlist_value\x18\x05 \x01(\x0b2\x14.engram.MetadataLi"
+    b"stH\x00\x12(\n\tmap_value\x18\x06 \x01(\x0b2\x13.engram.MetadataMapH\x00B\x06"
+    b'\n\x04kind"4\n\x0eAddFactRequest\x12\x0c\n\x04text\x18\x01 \x01(\t\x12\x14\n\x0csource'
+    b'_label\x18\x02 \x01(\t"D\n\x13SetPredicateRequest\x12\x10\n\x08human_id\x18'
+    b'\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\r\n\x05value\x18\x03 \x01(\t"L\n\x13GetPredica'
+    b"teRequest\x12\x10\n\x08human_id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x15\n\rdef"
+    b'ault_value\x18\x03 \x01(\t""\n\x11PredicateResponse\x12\r\n\x05value\x18\x01'
+    b' \x01(\t"\xe4\x01\n\x0eProposeRequest\x12\x0f\n\x07request\x18\x01 \x01(\t\x12\x12\n\nrequ'
+    b"est_id\x18\x02 \x01(\t\x12\x10\n\x08human_id\x18\x03 \x01(\t\x12\x11\n\tnamespace\x18\x04 \x01("
+    b"\t\x12\x1b\n\x13context_fingerprint\x18\x05 \x01(\t\x12\x12\n\x05limit\x18\x06 \x01(\x05H\x00\x88"
+    b"\x01\x01\x12.\n\x11required_metadata\x18\x07 \x01(\x0b2\x13.engram.MetadataM"
+    b'ap\x12\x1d\n\x15required_source_label\x18\x08 \x01(\tB\x08\n\x06_limit"v\n\x0eR'
+    b"esolveRequest\x12\x13\n\x0bproposal_id\x18\x01 \x01(\t\x12)\n\x07outcome\x18\x02 "
+    b"\x01(\x0e2\x18.engram.RegulatorOutcome\x12\x14\n\x0cstatement_id\x18\x03 "
+    b'\x01(\t\x12\x0e\n\x06reason\x18\x04 \x01(\t"\xcc\x01\n\x14LearnResponseRequest\x12\x0f\n\x07'
+    b"request\x18\x01 \x01(\t\x12\x10\n\x08response\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 "
+    b"\x01(\t\x12\x10\n\x08human_id\x18\x04 \x01(\t\x12\x11\n\tnamespace\x18\x05 \x01(\t\x12\x1b\n\x13cont"
+    b"ext_fingerprint\x18\x06 \x01(\t\x12\x14\n\x0csource_label\x18\x07 \x01(\t\x12%\n\x08m"
+    b'etadata\x18\x08 \x01(\x0b2\x13.engram.MetadataMap"Q\n\x15RetireResp'
+    b"onseRequest\x12\x14\n\x0cstatement_id\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01("
+    b'\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t"/\n\x19ResponsesBySupportReque'
+    b'st\x12\x12\n\nrecord_ids\x18\x01 \x03(\t"\xd6\x02\n\x16ResolveEvidenceReques'
+    b"t\x12\x0f\n\x07request\x18\x01 \x01(\t\x12\x12\n\nrequest_id\x18\x02 \x01(\t\x12\x10\n\x08human_"
+    b"id\x18\x03 \x01(\t\x12\x11\n\tnamespace\x18\x04 \x01(\t\x12\x1b\n\x13context_fingerpri"
+    b"nt\x18\x05 \x01(\t\x12)\n\x08identity\x18\x06 \x01(\x0b2\x17.google.protobuf.Str"
+    b"uct\x12.\n\x11required_metadata\x18\x07 \x01(\x0b2\x13.engram.Metadata"
+    b"Map\x12\x1d\n\x15required_source_label\x18\x08 \x01(\t\x12'\n\x06budget\x18\t \x01"
     b"(\x0b2\x17.google.protobuf.Struct\x12\x1c\n\x14configured_resolv"
     b'ers\x18\n \x03(\t\x12\x14\n\x0caccept_exact\x18\x0b \x01(\x08"\x99\x01\n\x0fEvidencePack'
     b"age\x12(\n\x07records\x18\x02 \x03(\x0b2\x17.google.protobuf.Struct\x12\x16\n"
@@ -60,29 +76,29 @@ DESCRIPTOR = imported_descriptor_pool.Default().AddSerializedFile(
     b'R_OUTCOME_REJECTED_QUALITY\x10\x02\x12&\n"REGULATOR_OUTCOM'
     b"E_REJECTED_CONTEXT\x10\x03\x12$\n REGULATOR_OUTCOME_REJECT"
     b"ED_STALE\x10\x04\x12%\n!REGULATOR_OUTCOME_REJECTED_POLICY\x10"
-    b"\x052\xc6\x07\n\rEngramService\x12N\n\x11StartConversation\x12 .engra"
+    b"\x052\xcc\x07\n\rEngramService\x12N\n\x11StartConversation\x12 .engra"
     b"m.StartConversationRequest\x1a\x17.google.protobuf.Str"
     b"uct\x124\n\x04Chat\x12\x13.engram.ChatRequest\x1a\x17.google.protob"
-    b"uf.Struct\x12C\n\x13InspectConversation\x12\x13.engram.UserRe"
-    b"quest\x1a\x17.google.protobuf.Struct\x12B\n\x12FinishConversa"
-    b"tion\x12\x13.engram.UserRequest\x1a\x17.google.protobuf.Stru"
-    b"ct\x12@\n\x10StopConversation\x12\x13.engram.UserRequest\x1a\x17.go"
-    b"ogle.protobuf.Struct\x12:\n\x07AddFact\x12\x16.engram.AddFact"
-    b"Request\x1a\x17.google.protobuf.Struct\x12F\n\x0cSetPredicate"
-    b"\x12\x1b.engram.SetPredicateRequest\x1a\x19.engram.Predicate"
-    b"Response\x12F\n\x0cGetPredicate\x12\x1b.engram.GetPredicateRe"
-    b"quest\x1a\x19.engram.PredicateResponse\x12:\n\x07Propose\x12\x16.en"
-    b"gram.ProposeRequest\x1a\x17.google.protobuf.Struct\x12:\n\x07"
-    b"Resolve\x12\x16.engram.ResolveRequest\x1a\x17.google.protobu"
-    b"f.Struct\x12F\n\rLearnResponse\x12\x1c.engram.LearnResponse"
-    b"Request\x1a\x17.google.protobuf.Struct\x12H\n\x0eRetireRespon"
-    b"se\x12\x1d.engram.RetireResponseRequest\x1a\x17.google.proto"
-    b"buf.Struct\x12P\n\x12ResponsesBySupport\x12!.engram.Respon"
-    b"sesBySupportRequest\x1a\x17.google.protobuf.Struct\x12<\n\t"
-    b"GetStatus\x12\x16.google.protobuf.Empty\x1a\x17.google.proto"
-    b"buf.Struct2d\n\x15EngramEvidenceService\x12K\n\x0fResolveEv"
-    b"idence\x12\x1e.engram.ResolveEvidenceRequest\x1a\x18.engram."
-    b"ResolutionResultb\x06proto3"
+    b"uf.Struct\x12D\n\x13InspectConversation\x12\x14.engram.HumanR"
+    b"equest\x1a\x17.google.protobuf.Struct\x12F\n\x12FinishConvers"
+    b"ation\x12\x14.engram.HumanRequest\x1a\x1a.engram.Conversatio"
+    b"nReport\x12A\n\x10StopConversation\x12\x14.engram.HumanReques"
+    b"t\x1a\x17.google.protobuf.Struct\x12:\n\x07AddFact\x12\x16.engram.A"
+    b"ddFactRequest\x1a\x17.google.protobuf.Struct\x12F\n\x0cSetPre"
+    b"dicate\x12\x1b.engram.SetPredicateRequest\x1a\x19.engram.Pre"
+    b"dicateResponse\x12F\n\x0cGetPredicate\x12\x1b.engram.GetPredi"
+    b"cateRequest\x1a\x19.engram.PredicateResponse\x12:\n\x07Propos"
+    b"e\x12\x16.engram.ProposeRequest\x1a\x17.google.protobuf.Stru"
+    b"ct\x12:\n\x07Resolve\x12\x16.engram.ResolveRequest\x1a\x17.google.p"
+    b"rotobuf.Struct\x12F\n\rLearnResponse\x12\x1c.engram.LearnRe"
+    b"sponseRequest\x1a\x17.google.protobuf.Struct\x12H\n\x0eRetire"
+    b"Response\x12\x1d.engram.RetireResponseRequest\x1a\x17.google"
+    b".protobuf.Struct\x12P\n\x12ResponsesBySupport\x12!.engram."
+    b"ResponsesBySupportRequest\x1a\x17.google.protobuf.Stru"
+    b"ct\x12<\n\tGetStatus\x12\x16.google.protobuf.Empty\x1a\x17.google"
+    b".protobuf.Struct2d\n\x15EngramEvidenceService\x12K\n\x0fRes"
+    b"olveEvidence\x12\x1e.engram.ResolveEvidenceRequest\x1a\x18.e"
+    b"ngram.ResolutionResultb\x06proto3"
 )
 
 module_globals = globals()

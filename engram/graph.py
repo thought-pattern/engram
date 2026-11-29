@@ -16,6 +16,7 @@ from asyncio import (
     get_running_loop as asyncio_get_running_loop,
     new_event_loop as asyncio_new_event_loop,
     run_coroutine_threadsafe as asyncio_run_coroutine_threadsafe,
+    to_thread as asyncio_to_thread,
     wait as asyncio_wait,
 )
 from collections.abc import Mapping
@@ -23,6 +24,7 @@ from concurrent.futures import wait as futures_wait
 from datetime import datetime, timedelta
 from logging import getLogger as logging_getLogger
 from math import isfinite as math_isfinite
+from ssl import SSLError, create_default_context
 from threading import Lock as threading_Lock, RLock as threading_RLock, Thread as threading_Thread
 from uuid import UUID
 
@@ -53,9 +55,11 @@ from engram.constants_graph import (
     MAX_VECTOR_INDEX_NAME_BYTES,
     PROPOSITION_MODALITY_OPERATORS,
     PROPOSITION_POLARITIES,
+    PROPOSITION_PROJECTION_ASSERTION_SELECTION,
     PROPOSITION_PROJECTION_BY_ID_QUERY,
     PROPOSITION_PROJECTION_FIELDS,
     PROPOSITION_PROJECTION_RECORD_FIELDS,
+    PROPOSITION_PROJECTION_RETURN,
     RELATION_ONE_HOP_PROPOSITION_PROJECTION_QUERY,
     RELATION_ONE_HOP_RESULT_FIELDS,
     STRUCTURED_ENTITY_PROPOSITION_PROJECTION_QUERY,
@@ -75,7 +79,6 @@ from engram.constants_relation import (
     MAX_RELATION_CANDIDATES,
     MAX_RELATION_LABEL_BYTES,
     MAX_RELATION_PLAN_ROWS,
-    MAX_RELATION_SURFACES,
     ExpectedObjectType,
     PredicateCardinality,
 )
@@ -90,6 +93,79 @@ logger = logging_getLogger(__name__)
 
 
 FIXED_READ_PROCEDURE_QUERIES = (VECTOR_PROPOSITION_PROJECTION_QUERY, VECTOR_SEARCH_PROPOSITIONS_QUERY, VECTOR_INDEX_REACH_QUERY)
+PROPOSITION_PROJECTIONS_BY_IDS_QUERY = (
+    "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
+    "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
+    "MATCH (c)-[:HAS_ARGUMENT]->(object_binding:SemanticBinding)-[:BINDS_ENTITY]->(object:Entity) "
+    "MATCH (c)-[support:SUPPORTED_BY]->(assertion:Assertion) "
+    "WHERE subject_binding.role = 'subject' AND object_binding.role = 'object' "
+    "AND c.id IN $proposition_ids "
+    "AND ((c.lifecycle_disposition = 'active' AND c.retired_at IS NULL) OR c.retired_at IS NOT NULL) "
+    "AND assertion.lifecycle_disposition = 'active' "
+    "AND assertion.retired_at IS NULL AND support.retired_at IS NULL "
+    + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + PROPOSITION_PROJECTION_RETURN
+    + "0.0 AS structured_match, false AS structured_match_available, "
+    "0.0 AS semantic_similarity, false AS semantic_similarity_available "
+    "ORDER BY c.id LIMIT $limit"
+)
+CANONICAL_PREDICATE_MATCH_BATCH_QUERY = (
+    "MATCH (predicate:Predicate) "
+    "WITH predicate, coalesce(predicate.synonyms, []) AS synonyms, "
+    "coalesce(predicate.primary_label, predicate.label, predicate.canonical_id) AS primary_label, "
+    "coalesce(predicate.object_type, 'UNKNOWN') AS object_type "
+    "WITH predicate.canonical_id AS canonical_id, primary_label, synonyms, object_type, "
+    "toLower(predicate.canonical_id) AS folded_id, toLower(primary_label) AS folded_label, "
+    "[synonym IN synonyms | toLower(synonym)] AS folded_synonyms "
+    "UNWIND $surfaces AS surface "
+    "WITH surface, toLower(surface) AS folded_surface, canonical_id, primary_label, synonyms, object_type, "
+    "folded_id, folded_label, folded_synonyms "
+    "WHERE folded_id = folded_surface OR folded_label = folded_surface OR folded_surface IN folded_synonyms "
+    "RETURN surface, canonical_id, primary_label, synonyms, object_type "
+    "ORDER BY surface, CASE WHEN folded_id = folded_surface OR folded_label = folded_surface THEN 0 ELSE 1 END, "
+    "canonical_id LIMIT $limit"
+)
+RELATION_ONE_HOP_BATCH_QUERY = (
+    "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
+    "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
+    "MATCH (c)-[:HAS_ARGUMENT]->(object_binding:SemanticBinding)-[:BINDS_ENTITY]->(object:Entity) "
+    "MATCH (c)-[support:SUPPORTED_BY]->(assertion:Assertion) "
+    "WHERE subject_binding.role = 'subject' AND object_binding.role = 'object' "
+    "AND subject.canonical_id IN $subject_entity_ids AND predicate.canonical_id = $predicate_id "
+    "AND ((c.lifecycle_disposition = 'active' AND c.retired_at IS NULL) "
+    "OR ($include_historical = true AND c.retired_at IS NOT NULL)) "
+    "AND assertion.lifecycle_disposition = 'active' AND assertion.retired_at IS NULL "
+    "AND support.retired_at IS NULL "
+    + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + PROPOSITION_PROJECTION_RETURN
+    + "1.0 AS structured_match, true AS structured_match_available, "
+    "0.0 AS semantic_similarity, false AS semantic_similarity_available, "
+    "object.primary_label AS object_label, coalesce(object.entity_type, 'UNKNOWN') AS object_type, "
+    "coalesce(predicate.cardinality, 'UNKNOWN') AS predicate_cardinality "
+    "ORDER BY subject.canonical_id, c.id LIMIT $limit"
+)
+REVALIDATED_RELATION_ONE_HOP_QUERY = (
+    "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
+    "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
+    "MATCH (c)-[:HAS_ARGUMENT]->(object_binding:SemanticBinding)-[:BINDS_ENTITY]->(object:Entity) "
+    "MATCH (c)-[support:SUPPORTED_BY]->(assertion:Assertion) "
+    "WHERE subject_binding.role = 'subject' AND object_binding.role = 'object' "
+    "AND subject.canonical_id = $subject_entity_id AND predicate.canonical_id = $predicate_id "
+    "AND ((c.lifecycle_disposition = 'active' AND c.retired_at IS NULL) "
+    "OR ($include_historical = true AND c.retired_at IS NOT NULL)) "
+    "AND assertion.lifecycle_disposition = 'active' AND assertion.retired_at IS NULL "
+    "AND support.retired_at IS NULL "
+    + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + PROPOSITION_PROJECTION_RETURN
+    + "1.0 AS structured_match, true AS structured_match_available, "
+    "0.0 AS semantic_similarity, false AS semantic_similarity_available, "
+    "object.primary_label AS object_label, coalesce(object.entity_type, 'UNKNOWN') AS object_type, "
+    "coalesce(predicate.cardinality, 'UNKNOWN') AS predicate_cardinality, "
+    "subject.primary_label AS subject_label, "
+    "coalesce(predicate.primary_label, predicate.label, predicate.canonical_id) AS predicate_label "
+    "ORDER BY c.id LIMIT $limit"
+)
+REVALIDATED_RELATION_ONE_HOP_FIELDS = RELATION_ONE_HOP_RESULT_FIELDS | {"subject_label", "predicate_label"}
 
 
 def is_connection_error(err: BaseException) -> bool:
@@ -203,8 +279,8 @@ def optional_projection_text(value: object, available: bool, name: str, maximum_
 
 
 def projection_text_collection(value: object, name: str) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple)) or len(value) > MAX_RELATION_SURFACES:
-        raise InvalidRequestError(f"{name} must be a collection of at most {MAX_RELATION_SURFACES} strings")
+    if not isinstance(value, (list, tuple)):
+        raise InvalidRequestError(f"{name} must be a sequence of strings")
     normalized = tuple(require_text(item, f"{name} value", MAX_RELATION_LABEL_BYTES, allow_empty=False) for item in value)
     if normalized != tuple(dict.fromkeys(normalized)):
         raise InvalidRequestError(f"{name} must contain unique values")
@@ -553,7 +629,13 @@ def decode_projection_rows(rows: object, projection_id: PropositionProjectionQue
         if proposition_id in decoded and decoded.get(proposition_id, {}) != projection:
             raise InvalidRequestError(f"conflicting Proposition projections for Proposition ID: {proposition_id}")
         decoded[proposition_id] = projection
-    result = [decoded.get(proposition_id, {}) for proposition_id in sorted(decoded)]
+    if projection_id == PropositionProjectionQuery.VECTOR:
+        result = sorted(
+            decoded.values(),
+            key=lambda item: (-item.get("semantic_similarity", 0.0), item.get("proposition_id", "")),
+        )
+    else:
+        result = [decoded.get(proposition_id, {}) for proposition_id in sorted(decoded)]
     return result
 
 
@@ -612,31 +694,43 @@ def decode_relation_projection_rows(rows: object, limit: int) -> list[dict]:
     return result
 
 
-def nearest_passing_rows(connection, statement: str, parameters: dict, limit: int) -> list:
+def nearest_passing_rows(
+    connection,
+    statement: str,
+    parameters: dict,
+    limit: int,
+    *,
+    max_window: int = MAX_GRAPH_VECTOR_LIMIT,
+) -> list:
     """Read up to ``limit`` rows of a fixed vector statement whose filters follow the index's nearest window.
 
     The index answers with the window's nearest Propositions of every shape and the statement's filters drop those
-    that do not pass, so the window starts at ``limit`` and doubles until ``limit`` rows pass or fewer of the window's
-    index rows than the window reach the similarity floor, when the index holds no further candidate. The rows are
-    then the nearest passing ones, as if the filters applied before the nearest were taken (D-1211).
+    that do not pass, so the window starts at ``limit`` and doubles up to the bounded recall ceiling until ``limit``
+    rows pass or fewer of the window's index rows than the window reach the similarity floor, when the index holds no
+    further candidate.
     """
     reach_parameters = {
         "index_name": parameters.get("index_name", ""),
         "query_embedding": parameters.get("query_embedding", []),
         "min_similarity": parameters.get("min_similarity", 0.0),
     }
+    ceiling = max(limit, min(max_window, MAX_GRAPH_READ_ROWS))
+    max_steps = ceiling.bit_length() + 2
     window = limit
     reads = 0
-    while True:
+    previous_reached = -1
+    rows: list = []
+    for _ in range(max_steps):
         rows = connection.execute(statement, {**parameters, "window": window, "limit": limit})
         reads += 1
-        if len(rows) >= limit:
+        if len(rows) >= limit or window >= ceiling:
             break
         reach = connection.execute(VECTOR_INDEX_REACH_QUERY, {**reach_parameters, "window": window})
         reached = reach[0].get("reached", 0) if reach and isinstance(reach[0], dict) else 0
-        if not isinstance(reached, int) or reached < window:
+        if isinstance(reached, bool) or not isinstance(reached, int) or reached < window or reached <= previous_reached:
             break
-        window *= 2
+        previous_reached = reached
+        window = min(window * 2, ceiling)
     if reads > 1:
         logger.info(
             "code=graph_vector_window_widened Vector read widened its index window to %d rows "
@@ -699,6 +793,49 @@ def graph_single(records: list) -> dict:
     return record
 
 
+class DriverSchemaConnection:
+    """Read-only adapter that checks a replacement driver's catalog before publishing it."""
+
+    def __init__(self, owner, loop, driver) -> None:
+        self.owner = owner
+        self.loop = loop
+        self.driver = driver
+
+    def execute(self, query: str, parameters=()) -> list:
+        if is_write_cypher(query) and query not in FIXED_READ_PROCEDURE_QUERIES:
+            raise ValueError("ENGRAM graph access is read-only")
+        query_parameters = dict(parameters) if isinstance(parameters, Mapping) else {}
+        try:
+            result = self.owner.run_on(self.loop, self.driver, query, query_parameters)
+            return result
+        except (Neo4jError, DriverError, OSError) as err:
+            raise RuntimeError(f"Query failed ({type(err).__name__})") from err
+
+
+def bolt_driver_target(host: str, port: int, use_tls: bool = False, ca_certificate: str = "") -> tuple[str, dict]:
+    """Build the direct Bolt URI and verified TLS options for one graph endpoint."""
+    if type(use_tls) is not bool:
+        raise ValueError("graph use_tls must be a boolean")
+    if not isinstance(ca_certificate, str):
+        raise ValueError("graph ca_certificate must be a string")
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    pem = ca_certificate.strip()
+    if not use_tls:
+        if pem:
+            raise ValueError("graph ca_certificate requires graph use_tls")
+        plain = (f"bolt://{formatted_host}:{port}", {})
+        return plain
+    if pem:
+        try:
+            tls_context = create_default_context(cadata=pem)
+        except (SSLError, ValueError) as err:
+            raise ValueError("graph ca_certificate is not valid PEM") from err
+        custom_tls = (f"bolt://{formatted_host}:{port}", {"ssl_context": tls_context})
+        return custom_tls
+    system_tls = (f"bolt+s://{formatted_host}:{port}", {})
+    return system_tls
+
+
 class MemGraphConnection:
     """Manages a connection to a Bolt graph database through the neo4j async driver.
 
@@ -718,15 +855,22 @@ class MemGraphConnection:
         port: int = DEFAULT_GRAPH_PORT,
         username: str = "",
         password: str = "",
+        *,
+        use_tls: bool = False,
+        ca_certificate: str = "",
     ):
+        bolt_driver_target(host, port, use_tls, ca_certificate)
         self.host = host
         self.port = port
         self.username = username
         self.password = password
+        self.use_tls = use_tls
+        self.ca_certificate = ca_certificate
         # Sockets the driver's pool has opened, how many had keepalive set, and how many were connected at the last scan.
         self.opened = 0
         self.kept_alive = 0
         self.active_sockets = 0
+        self.schema_checked = False
         self.schema_report = {}
         self.driver = ()
         self.available = False
@@ -742,22 +886,24 @@ class MemGraphConnection:
 
     def driver_uri(self) -> str:
         """Return the direct (non-routing) Bolt URI for the configured host."""
-        host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
-        result = f"bolt://{host}:{self.port}"
-        return result
+        uri, unused_options = bolt_driver_target(self.host, self.port, self.use_tls, self.ca_certificate)
+        return uri
 
     def socket_opening(self, address) -> list:
         """The pool's resolver: count each socket the pool opens, so its keepalive watchdog is set."""
         self.opened += 1
         return [address]
 
-    def keep_opened_sockets_alive(self) -> None:
+    def keep_opened_sockets_alive(self, *, in_flight: bool = False) -> None:
         """Set the keepalive watchdog on every socket the pool opened once it finishes connecting."""
         opened = self.opened
         if opened != self.kept_alive:
             configured = keep_graph_sockets_alive(self.host, self.port)
             with self.internal_lock:
-                if configured <= 0:
+                if not in_flight:
+                    self.active_sockets = max(0, configured)
+                    self.kept_alive = opened
+                elif configured <= 0:
                     self.active_sockets = 0
                 elif configured > self.active_sockets:
                     newly_established = configured - self.active_sockets
@@ -768,12 +914,14 @@ class MemGraphConnection:
 
     async def open_driver(self):
         """Create a driver, prove it can reach the database and set its socket's keepalive watchdog."""
+        uri, tls_options = bolt_driver_target(self.host, self.port, self.use_tls, self.ca_certificate)
         driver = AsyncGraphDatabase.driver(
-            self.driver_uri(),
+            uri,
             auth=(self.username, self.password),
             # Taking a pooled connection, opening it included, waits as long as it takes.
             connection_acquisition_timeout=float("inf"),
             resolver=self.socket_opening,
+            **tls_options,
         )
         try:
             await driver.verify_connectivity()
@@ -868,9 +1016,35 @@ class MemGraphConnection:
             log("Graph database reconnect failed at %s:%d (%s)", self.host, self.port, failure_origin(err))
             result = False
             return result
+        check_loop = asyncio_get_running_loop()
+        verified_report = self.schema_report
+        if self.schema_checked or self.schema_report:
+            try:
+                verified_report = await asyncio_to_thread(
+                    verify_schema,
+                    DriverSchemaConnection(self, check_loop, driver),
+                    packaged_schema(),
+                )
+                if not verified_report.get("valid", False):
+                    raise RuntimeError(f"graph database schema preflight failed: {verified_report}")
+            except Exception as err:
+                try:
+                    await driver.close()
+                finally:
+                    with self.internal_lock:
+                        self.active_sockets = 0
+                        self.kept_alive = self.opened
+                        self.schema_report = verified_report if isinstance(verified_report, dict) else {}
+                        self.reconnect_failures += 1
+                        first_failure = self.reconnect_failures == 1
+                log = logger.warning if first_failure else logger.debug
+                log("Graph database reconnect schema check failed at %s:%d (%s)", self.host, self.port, failure_origin(err))
+                result = False
+                return result
         with self.internal_lock:
-            disconnected = self.loop is not asyncio_get_running_loop()
+            disconnected = self.loop is not check_loop
             if not disconnected:
+                self.schema_report = verified_report
                 self.driver = driver
                 self.available = True
                 self.reconnect_needed = False
@@ -957,7 +1131,7 @@ class MemGraphConnection:
         try:
             # A connection the pool opens for this statement gets its watchdog within one check while the statement waits.
             while futures_wait((future,), timeout=GRAPH_KEEPALIVE_CHECK_SECONDS).not_done:
-                self.keep_opened_sockets_alive()
+                self.keep_opened_sockets_alive(in_flight=True)
             result = future.result()
         except Exception as err:
             if is_connection_error(err):
@@ -1073,7 +1247,11 @@ class MemGraphConnection:
         decoded = [canonical_entity_match_from_graph_row(row) for row in rows]
         if len({row.get("canonical_id", "") for row in decoded}) != len(decoded):
             raise InvalidRequestError("canonical entity query returned duplicate identities")
-        result = sorted(decoded, key=lambda row: row.get("canonical_id", ""))
+        folded_term = term.casefold()
+        result = sorted(
+            decoded,
+            key=lambda row: (row.get("primary_label", "").casefold() != folded_term, row.get("canonical_id", "")),
+        )
         return result
 
     def canonical_predicate_matches(self, surface: str, *, limit: int = MAX_RELATION_CANDIDATES) -> list[dict]:
@@ -1086,7 +1264,14 @@ class MemGraphConnection:
         decoded = [canonical_predicate_match_from_graph_row(row) for row in rows]
         if len({row.get("canonical_id", "") for row in decoded}) != len(decoded):
             raise InvalidRequestError("canonical Predicate query returned duplicate identities")
-        result = sorted(decoded, key=lambda row: row.get("canonical_id", ""))
+        folded_term = term.casefold()
+        result = sorted(
+            decoded,
+            key=lambda row: (
+                row.get("primary_label", "").casefold() != folded_term and row.get("canonical_id", "").casefold() != folded_term,
+                row.get("canonical_id", ""),
+            ),
+        )
         return result
 
     def relation_one_hop_proposition_projections(
@@ -1179,9 +1364,206 @@ class MemGraphConnection:
         result = decode_projection_rows(rows, PropositionProjectionQuery.BY_ID, "", 1)
         return result
 
+    def proposition_projections_by_ids(
+        self,
+        proposition_ids: tuple[str, ...],
+        basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    ) -> dict[str, list[dict]]:
+        """Re-read multiple Propositions by ID in bounded Bolt batches."""
+        if not isinstance(proposition_ids, tuple):
+            raise InvalidRequestError("Proposition projection batch proposition_ids must be a tuple")
+        unique_ids = tuple(
+            dict.fromkeys(
+                require_identifier(
+                    value,
+                    "Proposition projection revalidation proposition_id",
+                    maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES,
+                )
+                for value in proposition_ids
+            )
+        )
+        if not unique_ids:
+            result: dict[str, list[dict]] = {}
+            return result
+        basis_params = assertion_basis_parameters(basis_window)
+        chunk_size = max(1, MAX_PROPOSITION_PROJECTION_ROWS // 2)
+        by_id: dict[str, list[dict]] = {identifier: [] for identifier in unique_ids}
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = list(unique_ids[start : start + chunk_size])
+            row_limit = min(MAX_PROPOSITION_PROJECTION_ROWS, max(2, len(chunk) * 2))
+            rows = self.execute(
+                PROPOSITION_PROJECTIONS_BY_IDS_QUERY,
+                {"proposition_ids": chunk, "limit": row_limit, **basis_params},
+            )
+            decoded = decode_projection_rows(rows, PropositionProjectionQuery.BY_ID, "", len(chunk))
+            for item in decoded:
+                prop_id = item.get("proposition_id", "")
+                if prop_id in by_id:
+                    by_id[prop_id] = [item]
+        result = by_id
+        return result
+
+    def canonical_predicate_matches_batch(
+        self,
+        surfaces: tuple[str, ...],
+        *,
+        limit: int = MAX_RELATION_CANDIDATES,
+    ) -> dict[str, list[dict]]:
+        """Resolve multiple Predicate surfaces in one read-only Bolt query."""
+        if not isinstance(surfaces, tuple):
+            raise InvalidRequestError("canonical Predicate batch surfaces must be a tuple")
+        row_limit = projection_int(limit, "canonical Predicate match limit", 1, MAX_RELATION_CANDIDATES)
+        terms = tuple(
+            dict.fromkeys(
+                require_text(surface, "canonical Predicate surface", MAX_RELATION_LABEL_BYTES, allow_empty=False)
+                for surface in surfaces
+            )
+        )
+        if not terms:
+            result: dict[str, list[dict]] = {}
+            return result
+        batch_limit = min(MAX_GRAPH_READ_ROWS, max(row_limit, len(terms) * (row_limit + 1)))
+        rows = self.execute(
+            CANONICAL_PREDICATE_MATCH_BATCH_QUERY,
+            {"surfaces": list(terms), "limit": batch_limit},
+        )
+        if not isinstance(rows, list) or len(rows) > batch_limit:
+            raise InvalidRequestError("canonical Predicate batch query returned an invalid collection")
+        grouped: dict[str, list[dict]] = {term: [] for term in terms}
+        seen_ids: dict[str, set[str]] = {term: set() for term in terms}
+        expected_fields = CANONICAL_PREDICATE_MATCH_FIELDS | {"surface"}
+        for row in rows:
+            if not isinstance(row, Mapping) or set(row) != expected_fields:
+                raise InvalidRequestError("canonical Predicate batch row has invalid fields")
+            surface_value = require_text(row.get("surface", ""), "canonical Predicate surface", MAX_RELATION_LABEL_BYTES)
+            if surface_value not in grouped:
+                continue
+            predicate_row = {field: item for field, item in row.items() if field in CANONICAL_PREDICATE_MATCH_FIELDS}
+            decoded_row = canonical_predicate_match_from_graph_row(predicate_row)
+            canonical_id = decoded_row.get("canonical_id", "")
+            surface_seen = seen_ids.get(surface_value, set())
+            if canonical_id in surface_seen:
+                raise InvalidRequestError("canonical Predicate query returned duplicate identities")
+            surface_seen.add(canonical_id)
+            bucket = grouped.get(surface_value, [])
+            if len(bucket) < row_limit:
+                bucket.append(decoded_row)
+        result = {}
+        for term in terms:
+            folded_term = term.casefold()
+            result[term] = sorted(
+                grouped.get(term, []),
+                key=lambda item, folded=folded_term: (
+                    item.get("primary_label", "").casefold() != folded and item.get("canonical_id", "").casefold() != folded,
+                    item.get("canonical_id", ""),
+                ),
+            )
+        return result
+
+    def relation_one_hop_proposition_projections_batch(
+        self,
+        subject_entity_ids: tuple[str, ...],
+        predicate_id: str,
+        *,
+        limit: int = MAX_RELATION_PLAN_ROWS,
+        include_historical: bool = False,
+        basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    ) -> dict[str, list[dict]]:
+        """Execute one batched parameterized one-hop query across frontier subjects."""
+        if not isinstance(subject_entity_ids, tuple):
+            raise InvalidRequestError("relation batch subject_entity_ids must be a tuple")
+        predicate = require_identifier(
+            predicate_id, "relation predicate_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES
+        )
+        if not isinstance(include_historical, bool):
+            raise InvalidRequestError("relation include_historical must be a boolean")
+        row_limit = projection_int(limit, "relation one-hop limit", 1, MAX_RELATION_PLAN_ROWS)
+        subjects = tuple(
+            dict.fromkeys(
+                require_identifier(value, "relation subject_entity_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES)
+                for value in subject_entity_ids
+            )
+        )
+        if not subjects:
+            result: dict[str, list[dict]] = {}
+            return result
+        batch_limit = min(MAX_GRAPH_READ_ROWS, max(row_limit, len(subjects) * row_limit))
+        rows = self.execute(
+            RELATION_ONE_HOP_BATCH_QUERY,
+            {
+                "subject_entity_ids": list(subjects),
+                "predicate_id": predicate,
+                "include_historical": include_historical,
+                "limit": batch_limit,
+                **assertion_basis_parameters(basis_window),
+            },
+        )
+        decoded = decode_relation_projection_rows(rows, batch_limit)
+        grouped: dict[str, list[dict]] = {subject: [] for subject in subjects}
+        for item in decoded:
+            subject_id = item.get("projection", {}).get("subject_entity_id", "")
+            if subject_id in grouped and len(grouped.get(subject_id, [])) < row_limit:
+                grouped.get(subject_id, []).append(item)
+        result = grouped
+        return result
+
+    def revalidated_relation_one_hop(
+        self,
+        subject_entity_id: str,
+        predicate_id: str,
+        *,
+        limit: int = MAX_RELATION_PLAN_ROWS,
+        include_historical: bool = False,
+        basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
+    ) -> dict:
+        """Read one-hop Propositions alongside canonical subject and Predicate labels in one query."""
+        subject = require_identifier(
+            subject_entity_id, "relation subject_entity_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES
+        )
+        predicate = require_identifier(
+            predicate_id, "relation predicate_id", maximum_bytes=MAX_PROPOSITION_PROJECTION_IDENTIFIER_BYTES
+        )
+        if not isinstance(include_historical, bool):
+            raise InvalidRequestError("relation include_historical must be a boolean")
+        row_limit = projection_int(limit, "relation one-hop limit", 1, MAX_RELATION_PLAN_ROWS)
+        rows = self.execute(
+            REVALIDATED_RELATION_ONE_HOP_QUERY,
+            {
+                "subject_entity_id": subject,
+                "predicate_id": predicate,
+                "include_historical": include_historical,
+                "limit": row_limit,
+                **assertion_basis_parameters(basis_window),
+            },
+        )
+        if not isinstance(rows, list) or len(rows) > row_limit:
+            raise InvalidRequestError("relation one-hop query returned an invalid collection")
+        subject_label = ""
+        predicate_label = ""
+        stripped_rows: list[dict] = []
+        for row in rows:
+            if not isinstance(row, Mapping) or set(row) != REVALIDATED_RELATION_ONE_HOP_FIELDS:
+                raise InvalidRequestError("relation revalidation row has invalid fields")
+            subject_label = require_text(
+                row.get("subject_label", ""), "canonical entity primary label", MAX_RELATION_LABEL_BYTES, allow_empty=False
+            )
+            predicate_label = require_text(
+                row.get("predicate_label", ""), "canonical Predicate primary label", MAX_RELATION_LABEL_BYTES, allow_empty=False
+            )
+            stripped_rows.append({field: item for field, item in row.items() if field in RELATION_ONE_HOP_RESULT_FIELDS})
+        decoded = decode_relation_projection_rows(stripped_rows, row_limit)
+        result = {"rows": decoded, "subject_label": subject_label, "predicate_label": predicate_label}
+        return result
+
 
 def connect_graph(
-    host: str = DEFAULT_GRAPH_HOST, port: int = DEFAULT_GRAPH_PORT, username: str = "", password: str = ""
+    host: str = DEFAULT_GRAPH_HOST,
+    port: int = DEFAULT_GRAPH_PORT,
+    username: str = "",
+    password: str = "",
+    *,
+    use_tls: bool = False,
+    ca_certificate: str = "",
 ) -> MemGraphConnection:
     """Connect to the graph database and check that its schema is compatible.
 
@@ -1189,7 +1571,15 @@ def connect_graph(
     unreachable or incompatible graph fails startup rather than presenting
     an empty query result as graph readiness.
     """
-    client = MemGraphConnection(host=host, port=port, username=username, password=password)
+    client = MemGraphConnection(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        use_tls=use_tls,
+        ca_certificate=ca_certificate,
+    )
+    client.schema_checked = True
     # Ownership passes to the caller only after validation; every unsuccessful
     # connection or preflight outcome, including a raised catalog read, stops
     # the client's loop and driver here.

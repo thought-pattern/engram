@@ -88,6 +88,8 @@ def graph_config(
     port: int = DEFAULT_GRAPH_PORT,
     username: str = "",
     password: str = "",
+    use_tls: bool = False,
+    ca_certificate: str = "",
     enabled: bool = False,
     vector_enabled: bool = False,
     vector_index_name: str = PROPOSITION_VECTOR_INDEX_NAME,
@@ -112,6 +114,14 @@ def graph_config(
         raise ValueError("graph username must be a string")
     if not isinstance(password, str):
         raise ValueError("graph password must be a string")
+    if not isinstance(use_tls, bool):
+        raise ValueError("graph use_tls must be a boolean")
+    if not isinstance(ca_certificate, str):
+        raise ValueError("graph ca_certificate must be a string")
+    if ca_certificate.strip() and not use_tls:
+        raise ValueError("graph ca_certificate requires graph use_tls")
+    if ca_certificate.strip() and "-----BEGIN CERTIFICATE-----" not in ca_certificate:
+        raise ValueError("graph ca_certificate must contain PEM certificate data")
     if not isinstance(enabled, bool):
         raise ValueError("graph enabled must be a boolean")
     if not isinstance(vector_enabled, bool):
@@ -154,6 +164,8 @@ def graph_config(
         "port": port,
         "username": username,
         "password": password,
+        "use_tls": use_tls,
+        "ca_certificate": ca_certificate,
         "enabled": enabled,
         "vector_enabled": vector_enabled,
         "vector_index_name": vector_index_name.strip(),
@@ -499,7 +511,7 @@ def engram_config(
     stopwords=DEFAULT_STOPWORDS,
     expand_contractions: bool = True,
     retrieval_rewrites_enabled: bool = False,
-    learn_user_facts: bool = True,
+    learn_human_facts: bool = True,
     srai_depth_limit: int = DEFAULT_SRAI_DEPTH_LIMIT,
     use_stemming: bool = True,
     use_lemmatization: bool = True,
@@ -546,7 +558,7 @@ def engram_config(
     flags = {
         "expand_contractions": expand_contractions,
         "retrieval_rewrites_enabled": retrieval_rewrites_enabled,
-        "learn_user_facts": learn_user_facts,
+        "learn_human_facts": learn_human_facts,
         "use_stemming": use_stemming,
         "use_lemmatization": use_lemmatization,
         "use_synonyms": use_synonyms,
@@ -601,7 +613,8 @@ def require_store_limits(capacity: object, max_sessions: object, session_ttl_sec
     if not isinstance(max_sessions, int) or isinstance(max_sessions, bool) or max_sessions < 1:
         raise ValueError("max_sessions must be an integer of at least 1")
     if (
-        (type(session_ttl_seconds) is not int and type(session_ttl_seconds) is not float)
+        isinstance(session_ttl_seconds, bool)
+        or not isinstance(session_ttl_seconds, (int, float))
         or not math_isfinite(session_ttl_seconds)
         or session_ttl_seconds <= 0
     ):
@@ -621,7 +634,7 @@ def scoring_weights(weight_base: object, weight_recency: object, weight_hit_rate
     )
     if any(weight < 0 for weight in weights):
         raise ValueError("scoring weights must be finite and non-negative")
-    if sum(weights) <= 0:
+    if max(weights) <= 0:
         raise ValueError("scoring weights must sum to a positive value")
     return weights
 
@@ -667,9 +680,8 @@ def admitted_config_mapping(values: object, base_directory: str, source: str) ->
     """
     data = require_known_keys(values, set(engram_config()), "", source)
     for name, builder in SECTION_BUILDERS:
-        section_values = data.get(name, {})
-        if section_values:
-            data[name] = require_known_keys(section_values, set(builder()), name, source)
+        if name in data:
+            data[name] = require_known_keys(data.get(name, {}), set(builder()), name, source)
     section = data.get("conversation", {})
     if section:
         for key, kind in (("seed_files", "seed file"), ("set_files", "set file"), ("map_files", "map file")):
@@ -698,7 +710,7 @@ def read_config_mapping(path: str) -> dict:
         return result
     with open(path, encoding="utf-8") as handle:
         loaded = yaml_safe_load(handle)
-    if not loaded:
+    if not loaded and not isinstance(loaded, (bool, int, float, str, bytes, list, tuple, set, dict)):
         result = {}
         return result
     data = admitted_config_mapping(loaded, os_path.dirname(os_path.abspath(path)), path)

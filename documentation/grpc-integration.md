@@ -113,12 +113,7 @@ engram/engram_pb2.pyi
 engram/engram_pb2_grpc.py
 ```
 
-RPC requests have explicit fields, and `Resolve` uses the `RegulatorOutcome`
-enum. Conversation, inspection, and cache responses use
-`google.protobuf.Struct` at the external transport boundary. `ResolutionResult`
-names every top-level unified result field, while bounded candidate, evidence,
-diagnostic, resolver, and budget records remain core-owned structures carried
-through `Struct` fields.
+RPC requests have explicit fields, `Resolve` uses the `RegulatorOutcome` enum, and request metadata uses `MetadataMap` so boolean, signed 64-bit integer, and floating-point values keep their exact types. Conversation, inspection, and cache responses use `google.protobuf.Struct` at the external transport boundary, while `ConversationReport` carries signed 64-bit conversation seeds and `ResolutionResult` names every top-level unified result field alongside core-owned `Struct` structures.
 
 Regenerate after changing the contract:
 
@@ -138,7 +133,7 @@ pinned in `pyproject.toml`.
 
 | RPC | Purpose |
 | --- | --- |
-| `StartConversation` | Start one conversation; omitted/empty `user_id` means "0", whose session starts fresh. |
+| `StartConversation` | Start one conversation; omitted/empty `human_id` means "0", whose session starts fresh. |
 | `Chat` | Submit one observed conversation turn. |
 | `InspectConversation` | Return one active conversation and core diagnostics. |
 | `FinishConversation` | Return the current process-local report while the conversation remains active. |
@@ -195,10 +190,10 @@ from engram import engram_pb2, engram_pb2_grpc
 with grpc.insecure_channel("127.0.0.1:50051") as channel:
     conversation = engram_pb2_grpc.EngramServiceStub(channel)
     conversation.StartConversation(
-        engram_pb2.StartConversationRequest(user_id="Alice")
+        engram_pb2.StartConversationRequest(human_id="Alice")
     )
     turn = conversation.Chat(
-        engram_pb2.ChatRequest(user_id="Alice", text="Hello, Engram."),
+        engram_pb2.ChatRequest(human_id="Alice", text="Hello, Engram."),
         timeout=5,
     )
     print(MessageToDict(turn, preserving_proto_field_name=True).get("response", ""))
@@ -208,7 +203,7 @@ with grpc.insecure_channel("127.0.0.1:50051") as channel:
         engram_pb2.ResolveEvidenceRequest(
             request="What evidence is available?",
             request_id="resolve-1",
-            user_id="Alice",
+            human_id="Alice",
         ),
         timeout=5,
     )
@@ -260,6 +255,7 @@ in code without `http` serves no page, and GetStatus still carries the snapshot.
 | --- | --- |
 | `GET /` | The page; it polls `/api/health` |
 | `GET /health.js`, `/health-common.js`, `/health.css` | The page's renderer, the shared polling and drawing code, and the stylesheet |
+| `GET /brand.css`, `/brand-logo.svg`, and the declared font routes | The packaged Thought Pattern AI palette, seal and web fonts |
 | `GET /api/health` | The snapshot as JSON; GetStatus's `health` member holds the same snapshot |
 | `GET /health/live` | 200 while the listener answers |
 | `GET /health/ready` | 200 while the core is ready and healthy and shutdown has not begun, otherwise 503 |

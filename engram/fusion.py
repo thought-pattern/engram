@@ -4,6 +4,7 @@ from hashlib import sha256 as hashlib_sha256
 from logging import getLogger as logging_getLogger
 from math import isfinite as math_isfinite
 
+from engram.artifacts import metadata_values_equal
 from engram.constants import EARLIEST_UTC
 from engram.constants_artifacts import LifecycleState
 from engram.constants_fusion import (
@@ -33,13 +34,17 @@ from engram.constants_graph import PropositionProjectionQuery
 from engram.constants_relation import (
     COMPOSITION_CANDIDATE_PROVENANCE_FIELDS,
     GRAPH_COMPOSITION_PRODUCER,
+    MAX_COMPOSITION_BRANCHES,
     MAX_COMPOSITION_HOPS,
+    MAX_COMPOSITION_ROWS,
+    MAX_RELATION_PLAN_ROWS,
     RELATION_CANDIDATE_PROVENANCE_FIELDS,
     RELATION_ONE_HOP_PRODUCER,
     ExpectedObjectType,
     GraphCompositionOperator,
     PredicateCardinality,
     RelationSelectionReason,
+    TemporalQueryOperator,
 )
 from engram.constants_resolution import UTILITY_RESOLVER_PRODUCER, CandidateSource, EvidenceKind, ResolutionOutcome
 from engram.eligibility import evaluate_artifact_eligibility
@@ -52,7 +57,14 @@ from engram.feedback_values import (
     internal_fingerprint,
 )
 from engram.graph import validate_proposition_projection
-from engram.relation import phrase_relation_result
+from engram.graph_recall import (
+    current_proposition_projection,
+    current_proposition_projections,
+    relation_one_hop_proposition_projections,
+    strict_relation_one_hop_projections,
+    unpatched_memgraph_client,
+)
+from engram.relation import phrase_relation_result, select_relation_propositions
 from engram.reranking import TransparentLogisticReranker
 from engram.resolution import (
     empty_candidate,
@@ -315,13 +327,6 @@ def trusted_candidate_eligibility_to_dict(current: dict) -> dict:
     return result
 
 
-def permissive_candidate_authority(candidate: dict, frame: dict) -> dict:
-    """Return explicit conformance-only eligibility for isolated fixtures."""
-    del candidate, frame
-    result = candidate_eligibility()
-    return result
-
-
 def abstaining_candidate_authority(candidate: dict, frame: dict) -> dict:
     """Return the safe default when no current-state authority was supplied."""
     del candidate, frame
@@ -359,23 +364,61 @@ class EngramCandidateAuthority:
             internal_fingerprint(policy_fingerprint_value, "candidate feedback policy fingerprint")
         self.internal_feedback_store = feedback_store
         self.internal_policy_fingerprint = policy_fingerprint_value
+        self.internal_cache_active = False
+        self.internal_projection_cache: dict[tuple, dict[str, tuple[dict, ...]]] = {}
+        self.internal_relation_cache: dict[tuple, dict] = {}
+
+    def open_turn_cache(self) -> bool:
+        """Enable turn-scoped Proposition and one-hop relation caching."""
+        if self.internal_cache_active:
+            return False
+        self.internal_cache_active = True
+        self.internal_projection_cache = {}
+        self.internal_relation_cache = {}
+        return True
+
+    def close_turn_cache(self, opened: bool) -> None:
+        """Clear turn-scoped caches when the owning turn finishes."""
+        if opened:
+            self.internal_cache_active = False
+            self.internal_projection_cache = {}
+            self.internal_relation_cache = {}
+
+    def current_projections_by_id(self, proposition_ids: tuple[str, ...], window: dict) -> dict[str, tuple[dict, ...]]:
+        """Read current Proposition projections in a single batched lookup when supported."""
+        unique_ids = tuple(dict.fromkeys(value for value in proposition_ids if isinstance(value, str) and value))
+        if not unique_ids:
+            result: dict[str, tuple[dict, ...]] = {}
+            return result
+        window_key = tuple(
+            window.get(k, False)
+            for k in ("basis_start", "basis_start_available", "basis_end", "basis_end_available", "basis_end_inclusive")
+        )
+        bucket = self.internal_projection_cache.setdefault(window_key, {}) if self.internal_cache_active else {}
+        missing = tuple(prop_id for prop_id in unique_ids if prop_id not in bucket)
+        if missing:
+            reader = self.internal_engram.current_proposition_projection
+            fetched = (
+                current_proposition_projections(self.internal_engram, missing, window)
+                if getattr(reader, "__func__", ()) is current_proposition_projection
+                else {prop_id: reader(prop_id, window) for prop_id in missing}
+            )
+            if not self.internal_cache_active:
+                return fetched
+            bucket.update(fetched)
+        result = {prop_id: bucket.get(prop_id, ()) for prop_id in unique_ids}
+        return result
 
     def __call__(self, candidate: dict, frame: dict) -> dict:
         result = self.evaluate(candidate, frame)
         return result
 
     def current_relation_phrase(self, candidate: dict, provenance: dict, frame: dict) -> dict:
-        """Re-read a one-hop candidate's Proposition by ID and rebuild its phrase.
-
-        Returns the current projection, the phrase and the object type, or ``{}`` when the
-        Proposition is unavailable or malformed, no longer carries the recorded identity or
-        trust, or the recorded provenance is not a direct-answer selection. Only validation
-        failures (``ValueError``) count as unavailable; programming errors propagate.
-        """
+        """Re-read a one-hop candidate's Proposition by ID and rebuild its phrase."""
+        statement_id = candidate.get("statement_id", "")
+        window = assertion_basis_window(frame)
         try:
-            current_values = self.internal_engram.current_proposition_projection(
-                candidate.get("statement_id", ""), assertion_basis_window(frame)
-            )
+            current_values = self.current_projections_by_id((statement_id,), window).get(statement_id, ())
             if not isinstance(current_values, tuple) or len(current_values) != 1:
                 result = {}
                 return result
@@ -391,29 +434,119 @@ class EngramCandidateAuthority:
         except ValueError:
             result = {}
             return result
-        identity = (
-            current.get("subject_entity_id", ""),
-            current.get("predicate_id", ""),
-            current.get("object_entity_id", ""),
-        )
+        identity = (current.get("subject_entity_id", ""), current.get("predicate_id", ""), current.get("object_entity_id", ""))
         expected_identity = (
             provenance.get("subject_entity_id", ""),
             provenance.get("predicate_id", ""),
             provenance.get("object_entity_id", ""),
         )
+        allowed_reasons = {
+            RelationSelectionReason.SELECTED_UNIQUE,
+            RelationSelectionReason.SELECTED_LATEST,
+            RelationSelectionReason.SELECTED_TRUST_RANKED,
+        }
         unchanged = (
             current.get("projection_id", "") == PropositionProjectionQuery.BY_ID
             and identity == expected_identity
             and current.get("supplied_trust_available", False)
             and current.get("supplied_trust", 0.0) == provenance.get("supplied_trust", 0.0)
-            and selection_reason
-            in {
-                RelationSelectionReason.SELECTED_UNIQUE,
-                RelationSelectionReason.SELECTED_LATEST,
-                RelationSelectionReason.SELECTED_TRUST_RANKED,
-            }
+            and selection_reason in allowed_reasons
         )
-        result = {"current": current, "response": response, "object_type": object_type} if unchanged else {}
+        if not unchanged:
+            result = {}
+            return result
+        subject_label = provenance.get("subject_label", "")
+        predicate_label = provenance.get("predicate_label", "")
+        object_label = provenance.get("object_label", "")
+        client = self.internal_engram.graph_client
+        if client and callable(getattr(client, "relation_one_hop_proposition_projections", ())):
+            include_historical = frame.get("temporal_query", {}).get("operator", TemporalQueryOperator.UNSPECIFIED) not in {
+                TemporalQueryOperator.UNSPECIFIED,
+                TemporalQueryOperator.CURRENT,
+                TemporalQueryOperator.NOW,
+            }
+            use_combined = (
+                unpatched_memgraph_client(
+                    self.internal_engram,
+                    (
+                        "relation_one_hop_proposition_projections",
+                        "revalidated_relation_one_hop",
+                        "canonical_entity_matches",
+                        "canonical_predicate_matches",
+                    ),
+                )
+                and getattr(self.internal_engram.relation_one_hop_proposition_projections, "__func__", ())
+                is relation_one_hop_proposition_projections
+                and "canonical_entity_matches" not in self.internal_engram.__dict__
+                and "canonical_predicate_matches" not in self.internal_engram.__dict__
+            )
+            if use_combined:
+                rel_key = (expected_identity[0], expected_identity[1], include_historical, *window.values())
+                bundle = self.internal_relation_cache.get(rel_key, {}) if self.internal_cache_active else {}
+                if not bundle:
+                    try:
+                        bundle = client.revalidated_relation_one_hop(
+                            expected_identity[0],
+                            expected_identity[1],
+                            limit=MAX_RELATION_PLAN_ROWS,
+                            include_historical=include_historical,
+                            basis_window=window,
+                        )
+                    except (RuntimeError, ValueError):
+                        result = {}
+                        return result
+                    if self.internal_cache_active:
+                        self.internal_relation_cache[rel_key] = bundle
+                one_hop_rows = bundle.get("rows", [])
+                subject_label = bundle.get("subject_label", "") or subject_label
+                predicate_label = bundle.get("predicate_label", "") or predicate_label
+            else:
+                try:
+                    one_hop_rows = strict_relation_one_hop_projections(
+                        self.internal_engram,
+                        expected_identity[0],
+                        expected_identity[1],
+                        row_limit=MAX_RELATION_PLAN_ROWS,
+                        include_historical=include_historical,
+                        basis_window=window,
+                    )
+                except (RuntimeError, ValueError):
+                    result = {}
+                    return result
+            evaluator = PropositionEligibilityEvaluator()
+            eligible_rows = tuple(
+                row for row in one_hop_rows if evaluator.evaluate(row.get("projection", {}), frame).get("eligible", False)
+            )
+            selection = select_relation_propositions(eligible_rows, frame.get("temporal_query", {}))
+            if (
+                len(one_hop_rows) >= MAX_RELATION_PLAN_ROWS
+                or not selection.get("direct_answer", False)
+                or selection.get("selected_proposition_id", "") != statement_id
+            ):
+                result = {"conflict": True}
+                return result
+            matched_row = next(
+                (row for row in eligible_rows if row.get("projection", {}).get("proposition_id", "") == statement_id),
+                {},
+            )
+            if not matched_row:
+                result = {}
+                return result
+            object_label = matched_row.get("object_label", object_label)
+            object_type = matched_row.get("object_type", object_type)
+            if not use_combined:
+                if callable(getattr(client, "canonical_entity_matches", ())) and subject_label:
+                    entity_rows = self.internal_engram.canonical_entity_matches(subject_label)
+                    matched_entity = next((row for row in entity_rows if row.get("canonical_id", "") == expected_identity[0]), {})
+                    if matched_entity:
+                        subject_label = matched_entity.get("primary_label", subject_label)
+                if callable(getattr(client, "canonical_predicate_matches", ())) and predicate_label:
+                    predicate_rows = self.internal_engram.canonical_predicate_matches(predicate_label)
+                    matched_pred = next((row for row in predicate_rows if row.get("canonical_id", "") == expected_identity[1]), {})
+                    if matched_pred:
+                        predicate_label = matched_pred.get("primary_label", predicate_label)
+            response = phrase_relation_result(subject_label, predicate_label, object_label)
+        result = {"current": current, "response": response, "object_type": object_type, "conflict": False}
         return result
 
     def relation_candidate(self, candidate: dict, frame: dict) -> dict:
@@ -429,6 +562,12 @@ class EngramCandidateAuthority:
             return result
         if candidate.get("scope", {}) != frame.get("scope", {}):
             result = candidate_eligibility(False, False, False, (FusionPolicyReason.CANDIDATE_SCOPE_MISMATCH,))
+            return result
+        if frame.get("required_source_label", ""):
+            result = candidate_eligibility(False, False, False, (FusionPolicyReason.REQUIRED_SOURCE_MISMATCH,))
+            return result
+        if frame.get("required_metadata", {}):
+            result = candidate_eligibility(False, False, False, (FusionPolicyReason.REQUIRED_METADATA_MISMATCH,))
             return result
         candidate_evidence = candidate.get("evidence", ())
         only_reference = candidate_evidence[0] if len(candidate_evidence) == 1 else {}
@@ -451,6 +590,14 @@ class EngramCandidateAuthority:
                 False,
                 False,
                 (FusionPolicyReason.AUTHORITATIVE_STATEMENT_MISSING,),
+            )
+            return result
+        if rebuilt.get("conflict", False):
+            result = candidate_eligibility(
+                False,
+                False,
+                False,
+                (FusionPolicyReason.EXPLICIT_CONFLICT,),
             )
             return result
         current = rebuilt.get("current", {})
@@ -495,11 +642,23 @@ class EngramCandidateAuthority:
         proposition_ids, identity_chain, trust_chain, predicate_labels, terminal_labels, terminal_types = chains
         try:
             operator = GraphCompositionOperator(str(provenance.get("operator", "")))
-            object_type = ExpectedObjectType(str(terminal_types[0])) if terminal_types else ExpectedObjectType.UNKNOWN
+            terminal_type = ExpectedObjectType(str(terminal_types[0])) if terminal_types else ExpectedObjectType.UNKNOWN
         except ValueError:
             result = {}
             return result
+        if operator == GraphCompositionOperator.COUNT:
+            object_type = ExpectedObjectType.NUMBER
+        elif operator in {
+            GraphCompositionOperator.EXISTS,
+            GraphCompositionOperator.AND,
+            GraphCompositionOperator.OR,
+            GraphCompositionOperator.NOT,
+        }:
+            object_type = ExpectedObjectType.BOOLEAN
+        else:
+            object_type = terminal_type
         evaluator = PropositionEligibilityEvaluator()
+        validated_chain: list[tuple[str, tuple, float]] = []
         for proposition_id, identity_value, trust in zip(proposition_ids, identity_chain, trust_chain, strict=True):
             identity = identity_value if isinstance(identity_value, tuple) else ()
             chain_valid = (
@@ -512,8 +671,16 @@ class EngramCandidateAuthority:
             if not chain_valid:
                 result = {}
                 return result
+            validated_chain.append((proposition_id, identity, float(trust)))
+        try:
+            projections_by_id = self.current_projections_by_id(
+                tuple(prop_id for prop_id, _, _ in validated_chain), assertion_basis_window(frame)
+            )
+        except ValueError:
+            projections_by_id = {}
+        for proposition_id, identity, trust in validated_chain:
             try:
-                current_values = self.internal_engram.current_proposition_projection(proposition_id, assertion_basis_window(frame))
+                current_values = projections_by_id.get(proposition_id, ())
                 current = (
                     validate_proposition_projection(current_values[0])
                     if isinstance(current_values, tuple) and len(current_values) == 1
@@ -526,7 +693,6 @@ class EngramCandidateAuthority:
                 current.get("predicate_id", ""),
                 current.get("object_entity_id", ""),
             )
-            # The eligibility evaluation runs last, only for a Proposition that is otherwise unchanged.
             if (
                 not current
                 or current.get("projection_id", "") != PropositionProjectionQuery.BY_ID
@@ -554,7 +720,11 @@ class EngramCandidateAuthority:
             if not provenance.get("truth_available", False) or not isinstance(truth_value, bool):
                 result = {}
                 return result
-            response = f"{root_label} — {operator.value.lower()} {chain}: {'true' if truth_value else 'false'}."
+            if operator in {GraphCompositionOperator.AND, GraphCompositionOperator.OR}:
+                joined = f" {operator.value.lower()} ".join(str(value) for value in predicate_labels)
+                response = f"{root_label} — {joined}: {'true' if truth_value else 'false'}."
+            else:
+                response = f"{root_label} — {operator.value.lower()} {chain}: {'true' if truth_value else 'false'}."
         else:
             aggregate = provenance.get("aggregate_value", "")
             if not provenance.get("aggregate_value_available", False) or not isinstance(aggregate, str) or not aggregate:
@@ -563,6 +733,65 @@ class EngramCandidateAuthority:
             response = f"{root_label} — {operator.value.lower()} {chain}: {aggregate}."
         result = {"response": response, "object_type": object_type}
         return result
+
+    def proposition_record_current(self, record: dict, frame: dict) -> bool:
+        """Revalidate one Proposition evidence record against the current by-ID graph state."""
+        evaluator = PropositionEligibilityEvaluator()
+        refs = record.get("canonical_references", {})
+        entries = [
+            (
+                record.get("proposition_id", ""),
+                refs.get("subject_entity_id", ""),
+                refs.get("predicate_id", ""),
+                refs.get("object_entity_id", ""),
+            )
+        ]
+        for step in record.get("path", ()):
+            if isinstance(step, dict):
+                entries.append(
+                    (
+                        step.get("proposition_id", ""),
+                        step.get("subject_entity_id", ""),
+                        step.get("predicate_id", ""),
+                        step.get("object_entity_id", ""),
+                    )
+                )
+        unique_entries: list[tuple[str, str, str, str]] = []
+        checked: set[str] = set()
+        for proposition_id, subj_id, pred_id, obj_id in entries:
+            if not proposition_id or proposition_id in checked:
+                continue
+            checked.add(proposition_id)
+            unique_entries.append((proposition_id, subj_id, pred_id, obj_id))
+        try:
+            projections_by_id = self.current_projections_by_id(
+                tuple(prop_id for prop_id, _, _, _ in unique_entries), assertion_basis_window(frame)
+            )
+        except ValueError:
+            projections_by_id = {}
+        for proposition_id, subj_id, pred_id, obj_id in unique_entries:
+            try:
+                current_values = projections_by_id.get(proposition_id, ())
+                current = (
+                    validate_proposition_projection(current_values[0])
+                    if isinstance(current_values, tuple) and len(current_values) == 1
+                    else {}
+                )
+            except ValueError:
+                current = {}
+            current_identity = (
+                current.get("subject_entity_id", ""),
+                current.get("predicate_id", ""),
+                current.get("object_entity_id", ""),
+            )
+            if (
+                not current
+                or current.get("projection_id", "") != PropositionProjectionQuery.BY_ID
+                or current_identity != (subj_id, pred_id, obj_id)
+                or not evaluator.evaluate(current, frame).get("eligible", False)
+            ):
+                return False
+        return True
 
     def composition_candidate(self, candidate: dict, frame: dict) -> dict:
         """Revalidate every Proposition and reconstruct one bounded composition phrase."""
@@ -575,6 +804,12 @@ class EngramCandidateAuthority:
             return result
         if candidate.get("scope", {}) != frame.get("scope", {}):
             result = candidate_eligibility(False, False, False, (FusionPolicyReason.CANDIDATE_SCOPE_MISMATCH,))
+            return result
+        if frame.get("required_source_label", ""):
+            result = candidate_eligibility(False, False, False, (FusionPolicyReason.REQUIRED_SOURCE_MISMATCH,))
+            return result
+        if frame.get("required_metadata", {}):
+            result = candidate_eligibility(False, False, False, (FusionPolicyReason.REQUIRED_METADATA_MISMATCH,))
             return result
         # The exact field-set check above guarantees every key, so the defaults are never read.
         tuple_values = (
@@ -592,8 +827,12 @@ class EngramCandidateAuthority:
         identity_chain = tuple_values[1]
         trust_chain = tuple_values[2]
         predicate_labels = tuple_values[3]
-        if not 1 <= len(proposition_ids) <= MAX_COMPOSITION_HOPS or not (
-            len(identity_chain) == len(trust_chain) == len(predicate_labels) == len(proposition_ids)
+        max_labels = MAX_COMPOSITION_HOPS * MAX_COMPOSITION_BRANCHES
+        max_propositions = MAX_COMPOSITION_ROWS * MAX_COMPOSITION_BRANCHES
+        if (
+            not 1 <= len(predicate_labels) <= max_labels
+            or not 1 <= len(proposition_ids) <= max_propositions
+            or not (len(identity_chain) == len(trust_chain) == len(proposition_ids))
         ):
             result = candidate_eligibility(False, False, False, (FusionPolicyReason.AUTHORITATIVE_STATEMENT_MISSING,))
             return result
@@ -692,10 +931,12 @@ class EngramCandidateAuthority:
                 return result
             if "generation" in candidate_provenance:
                 candidate_generation = candidate_provenance.get("generation", 0)
+                content_gen = self.internal_engram.response_repository.content_generation(statement_id)
                 if (
                     isinstance(candidate_generation, bool)
                     or not isinstance(candidate_generation, int)
-                    or candidate_generation != generation
+                    or candidate_generation < max(1, content_gen)
+                    or candidate_generation > generation
                 ):
                     result = candidate_eligibility(
                         False,
@@ -710,7 +951,8 @@ class EngramCandidateAuthority:
                 return result
             # Presence is tested first, so the lookup default is never compared.
             if any(
-                key not in metadata or metadata.get(key, "") != value for key, value in frame.get("required_metadata", {}).items()
+                key not in metadata or not metadata_values_equal(metadata.get(key, ""), value)
+                for key, value in frame.get("required_metadata", {}).items()
             ):
                 result = candidate_eligibility(False, False, False, (FusionPolicyReason.REQUIRED_METADATA_MISMATCH,))
                 return result
@@ -1100,17 +1342,20 @@ class CandidateFusionEngine:
         result = merge_validated_candidate_eligibility(structural, authority)
         return result
 
-    def internal_score(self, normalized: dict) -> tuple[float, dict[FusionFeature, float]]:
+    def internal_score(self, normalized: dict, *, answer_eligible: bool = True) -> tuple[float, dict[FusionFeature, float]]:
         # The validated policy weights and normalized values cover every FusionFeature.
         weights = self.policy.get("weights", {})
         normalized_values = normalized.get("values", {})
         weighted = dict.fromkeys(FusionFeature, 0.0)
+        available_features = [
+            feature for feature in normalized.get("available", ()) if feature not in (FusionFeature.EXACT, FusionFeature.MARGIN)
+        ]
+        max_weight = max((weights.get(feature, 0.0) for feature in available_features), default=0.0)
+        scale = max_weight if max_weight > 1.0 else 1.0
         numerator = 0.0
         denominator = 0.0
-        for feature in normalized.get("available", ()):
-            if feature in (FusionFeature.EXACT, FusionFeature.MARGIN):
-                continue
-            weight = weights.get(feature, 0.0)
+        for feature in available_features:
+            weight = weights.get(feature, 0.0) / scale
             contribution = weight * normalized_values.get(feature, 0.0)
             weighted[feature] = contribution
             numerator += contribution
@@ -1118,7 +1363,7 @@ class CandidateFusionEngine:
         base = numerator / denominator if denominator else 0.0
         exact = normalized_values.get(FusionFeature.EXACT, 0.0) if FusionFeature.EXACT in normalized.get("available", ()) else 0.0
         weighted[FusionFeature.EXACT] = exact
-        score = exact + (1.0 - exact) * base
+        score = exact + (1.0 - exact) * base if answer_eligible else max(exact * 0.5, base)
         bounded_score = bounded_unit(score)
         result = (bounded_score, dict(weighted))
         return result
@@ -1227,7 +1472,7 @@ class CandidateFusionEngine:
             reasons.append(FusionPolicyReason.IDENTITY_FEATURE_MISMATCH)
         if (
             active
-            and not exact_present
+            and not deterministic_present
             and frame.get("expected_object_type", ExpectedObjectType.UNKNOWN) != ExpectedObjectType.UNKNOWN
             and (FusionFeature.OBJECT_TYPE not in available or values.get(FusionFeature.OBJECT_TYPE, 0.0) == 0.0)
         ):
@@ -1242,7 +1487,7 @@ class CandidateFusionEngine:
             "feature_available": eligibility.get("feature_available", ()),
         }
         normalized = {"values": values, "available": tuple(feature for feature in FusionFeature if feature in available)}
-        score, score_contributions = self.internal_score(normalized)
+        score, score_contributions = self.internal_score(normalized, answer_eligible=answer_eligible)
         digest = hashlib_sha256(f"{self.policy_fingerprint}:{frame.get('diagnostic_id', '')}:{statement_id}".encode()).hexdigest()
         fused = trusted_candidate(
             candidate_id=f"fused:sha256:{digest}",
@@ -1403,6 +1648,58 @@ class CandidateFusionEngine:
         result = {"fused": fused, "reranked_scores": reranked_scores, "reranker_report": reranker_report}
         return result
 
+    def checked_graph_propositions(self, contribution_groups: dict) -> dict[str, bool]:
+        checked: dict[str, bool] = {}
+        stale_reasons = {
+            FusionPolicyReason.AUTHORITATIVE_STATEMENT_MISSING,
+            FusionPolicyReason.AUTHORITATIVE_RESPONSE_MISMATCH,
+            FusionPolicyReason.ARTIFACT_INELIGIBLE,
+            FusionPolicyReason.SUPPORT_REFERENCE_STALE,
+        }
+        for group_items in contribution_groups.values():
+            for contribution_item in group_items:
+                cand_item = contribution_item.get("candidate", {})
+                cand_prov = cand_item.get("provenance", {})
+                cand_producer = cand_prov.get("producer", "")
+                if cand_item.get("source", CandidateSource.EXACT) != CandidateSource.UTILITY:
+                    continue
+                cand_elig = contribution_item.get("eligibility", {})
+                cand_reasons = set(cand_elig.get("reason_codes", ()))
+                if cand_producer == RELATION_ONE_HOP_PRODUCER:
+                    prop_id = cand_item.get("statement_id", "")
+                    if prop_id:
+                        if cand_elig.get("evidence_eligible", False):
+                            checked[prop_id] = True
+                        elif cand_reasons & stale_reasons:
+                            checked[prop_id] = False
+                elif cand_producer == GRAPH_COMPOSITION_PRODUCER:
+                    prop_ids = cand_prov.get("proposition_ids", ())
+                    if isinstance(prop_ids, tuple):
+                        if cand_elig.get("evidence_eligible", False):
+                            for prop_id in prop_ids:
+                                if isinstance(prop_id, str) and prop_id:
+                                    checked[prop_id] = True
+                        elif cand_reasons & stale_reasons:
+                            for prop_id in prop_ids:
+                                if isinstance(prop_id, str) and prop_id:
+                                    checked.setdefault(prop_id, False)
+        return checked
+
+    def prefetch_candidate_projections(self, ordered: tuple[dict, ...], frame: dict) -> None:
+        """Pre-load Proposition projections for deterministic graph candidates in one batch."""
+        authority = self.internal_authority
+        if isinstance(authority, EngramCandidateAuthority):
+            prefetch_ids: list[str] = []
+            for candidate in ordered:
+                cand_prov = candidate.get("provenance", {})
+                cand_producer = cand_prov.get("producer", "") if candidate.get("source", "") == CandidateSource.UTILITY else ""
+                if cand_producer == RELATION_ONE_HOP_PRODUCER and candidate.get("statement_id", ""):
+                    prefetch_ids.append(candidate.get("statement_id", ""))
+                elif cand_producer == GRAPH_COMPOSITION_PRODUCER and isinstance(cand_prov.get("proposition_ids", ()), tuple):
+                    prefetch_ids.extend(v for v in cand_prov.get("proposition_ids", ()) if isinstance(v, str) and v)
+            if prefetch_ids:
+                authority.current_projections_by_id(tuple(prefetch_ids), assertion_basis_window(frame))
+
     def decide(
         self,
         frame: dict,
@@ -1468,28 +1765,35 @@ class CandidateFusionEngine:
         )
         ordered = tuple(candidate for candidate, _ in ordered_keys)
         contribution_groups: dict[str, list[dict]] = {}
-        for candidate in ordered:
-            control_check()
-            normalized = normalize_validated_candidate_features(candidate)
-            eligibility = self.individual_eligibility(
-                candidate,
-                frame,
-                normalized,
-                candidate.get("candidate_id", "") in conflicting_candidate_ids,
-            )
-            normalized = apply_validated_authoritative_features(normalized, eligibility)
-            contribution = {"candidate": candidate, "normalized": normalized, "eligibility": eligibility}
-            contribution_groups.setdefault(candidate.get("statement_id", ""), []).append(contribution)
-            working_bytes += encoded_size(trusted_fusion_contribution_to_dict(contribution))
-            if working_bytes > memory_limit:
-                result = self.exhausted_decision(
+        authority = self.internal_authority
+        cache_opened = authority.open_turn_cache() if isinstance(authority, EngramCandidateAuthority) else False
+        try:
+            self.prefetch_candidate_projections(ordered, frame)
+            for candidate in ordered:
+                control_check()
+                normalized = normalize_validated_candidate_features(candidate)
+                eligibility = self.individual_eligibility(
+                    candidate,
                     frame,
-                    candidates,
-                    evidence,
-                    FusionPolicyReason.FUSION_MEMORY_EXHAUSTED,
-                    memory_limit,
+                    normalized,
+                    candidate.get("candidate_id", "") in conflicting_candidate_ids,
                 )
-                return result
+                normalized = apply_validated_authoritative_features(normalized, eligibility)
+                contribution = {"candidate": candidate, "normalized": normalized, "eligibility": eligibility}
+                contribution_groups.setdefault(candidate.get("statement_id", ""), []).append(contribution)
+                working_bytes += encoded_size(trusted_fusion_contribution_to_dict(contribution))
+                if working_bytes > memory_limit:
+                    result = self.exhausted_decision(
+                        frame,
+                        candidates,
+                        evidence,
+                        FusionPolicyReason.FUSION_MEMORY_EXHAUSTED,
+                        memory_limit,
+                    )
+                    return result
+        finally:
+            if isinstance(authority, EngramCandidateAuthority):
+                authority.close_turn_cache(cache_opened)
         fused_values = []
         for statement_id in sorted(contribution_groups):
             control_check()
@@ -1523,9 +1827,10 @@ class CandidateFusionEngine:
         )
         if ranked:
             margin_available = len(ranked) > 1
-            # A reranked leader with a lower fused score than the runner-up
-            # has no margin, so the disagreement resolves as ambiguous.
-            margin = max(0.0, ranked[0].get("score", 0.0) - ranked[1].get("score", 0.0)) if margin_available else 1.0
+            # Compare the leader against its strongest eligible competitor so reranking
+            # cannot manufacture a wider margin by placing a weaker fused score second.
+            strongest_competitor = max(item.get("score", 0.0) for item in ranked[1:]) if margin_available else 0.0
+            margin = max(0.0, ranked[0].get("score", 0.0) - strongest_competitor) if margin_available else 1.0
             top = ranked[0]
             values = dict(top.get("normalized", {}).get("values", {}))
             values[FusionFeature.MARGIN] = margin if margin_available else 0.0
@@ -1672,6 +1977,7 @@ class CandidateFusionEngine:
                 memory_limit,
             )
             return result
+        checked_propositions = self.checked_graph_propositions(contribution_groups)
         # The decision carries isolated copies of the engine-owned candidates it returns.
         result = {
             "outcome": outcome,
@@ -1684,6 +1990,7 @@ class CandidateFusionEngine:
             "reason_codes": tuple(dict.fromkeys(reasons)),
             "report": report,
             "working_memory_bytes": working_bytes,
+            "checked_propositions": checked_propositions,
         }
         return result
 

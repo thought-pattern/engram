@@ -3,7 +3,7 @@
 `EngramHealth` counts every Engram RPC by call and outcome as `HealthInterceptor` sees it arrive and answer, keeps the
 calls in progress, the latest finished calls, the errors by kind and a sample of recent activity every
 HEALTH_SAMPLE_SECONDS. Only call names, outcomes, times and counts are kept, never request or conversation content,
-user names or IDs; the standard gRPC health checks are not counted. Every figure covers the running process only. A
+human names or IDs; the standard gRPC health checks are not counted. Every figure covers the running process only. A
 counted call that waits for one of the gRPC server's threads is in the queue from its arrival at the server until a
 thread starts it: `CountedExecutor` is the server's thread pool and holds the wait in `EngramHealth`.
 
@@ -19,10 +19,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from errno import errorcode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from json import dumps as json_dumps
 from logging import getLogger
 from os import getpid
 from pathlib import Path
+from socket import AF_INET6 as socket_AF_INET6
 from threading import Lock as threading_Lock, Thread as threading_Thread, local as threading_local
 from time import monotonic
 
@@ -40,6 +42,11 @@ PAGE_FILES = {
     "/health.js": ("health.js", "text/javascript; charset=utf-8"),
     "/health-common.js": ("health-common.js", "text/javascript; charset=utf-8"),
     "/health.css": ("health.css", "text/css; charset=utf-8"),
+    "/brand.css": ("brand.css", "text/css; charset=utf-8"),
+    "/brand-logo.svg": ("brand-logo.svg", "image/svg+xml"),
+    "/cormorant-garamond.woff2": ("cormorant-garamond.woff2", "font/woff2"),
+    "/space-mono-400.woff2": ("space-mono-400.woff2", "font/woff2"),
+    "/space-mono-700.woff2": ("space-mono-700.woff2", "font/woff2"),
 }
 PAGE_HEADERS = {
     "Cache-Control": "no-store",
@@ -94,14 +101,16 @@ class EngramHealth:
         arrival = getattr(self.calls, "arrival", {})
         accepted = arrival.get("accepted", arrived)
         accepted_at = arrival.get("accepted_at", observed_at)
+        already_counted = arrival.get("counted_received", False)
         with self.lock:
             self.next_key += 1
             key = self.next_key
             self.items[key] = {"operation": operation, "accepted": accepted, "accepted_at": accepted_at, "started": arrived}
-            self.requests["received"] = self.requests.get("received", 0) + 1
-            self.requests["last_received_at"] = observed_at
-            row = self.requests.get("by_operation", {}).setdefault(operation, operation_counts())
-            row["received"] = row.get("received", 0) + 1
+            if not already_counted:
+                self.requests["received"] = self.requests.get("received", 0) + 1
+                self.requests["last_received_at"] = observed_at
+                row = self.requests.get("by_operation", {}).setdefault(operation, operation_counts())
+                row["received"] = row.get("received", 0) + 1
         return key
 
     def arriving(self, operation: str) -> bool:
@@ -120,7 +129,16 @@ class EngramHealth:
         with self.lock:
             self.next_wait += 1
             token = self.next_wait
-            self.thread_waits[token] = {"operation": operation, "accepted": monotonic(), "accepted_at": observed_at}
+            self.thread_waits[token] = {
+                "operation": operation,
+                "accepted": monotonic(),
+                "accepted_at": observed_at,
+                "counted_received": True,
+            }
+            self.requests["received"] = self.requests.get("received", 0) + 1
+            self.requests["last_received_at"] = observed_at
+            row = self.requests.get("by_operation", {}).setdefault(operation, operation_counts())
+            row["received"] = row.get("received", 0) + 1
         return token
 
     def thread_started(self, token: int, work, *args, **kwargs):
@@ -134,6 +152,21 @@ class EngramHealth:
         finally:
             self.calls.arrival = {}
         return result
+
+    def thread_cancelled(self, token: int, *, rejected_submit: bool = False) -> bool:
+        """Drop a pending gRPC thread-wait record when submission fails or its future is cancelled before running."""
+        if not token:
+            return False
+        with self.lock:
+            entry = self.thread_waits.pop(token, {})
+            if entry and rejected_submit and entry.get("counted_received", False):
+                operation = entry.get("operation", "")
+                self.requests["received"] = max(0, self.requests.get("received", 0) - 1)
+                row = self.requests.get("by_operation", {}).get(operation, {})
+                if row:
+                    row["received"] = max(0, row.get("received", 0) - 1)
+            removed = bool(entry)
+        return removed
 
     def current_key(self) -> int:
         """The key of the call this thread is serving, 0 outside a counted call."""
@@ -179,6 +212,7 @@ class EngramHealth:
             total = max(0.0, now - item.get("accepted", now))
             executed = "started" in item
             execution = max(0.0, item.get("worked", now) - item.get("started", now)) if executed else 0.0
+            queued = max(0.0, item.get("started", now) - item.get("accepted", now)) if executed else total
             self.requests["responses"] = self.requests.get("responses", 0) + 1
             self.requests["last_response_at"] = observed_at
             row = self.requests.get("by_operation", {}).setdefault(operation, operation_counts())
@@ -205,35 +239,42 @@ class EngramHealth:
                     "outcome": outcome,
                     "error_kind": error_kind,
                     "finished_at": observed_at,
-                    "queue_seconds": max(0.0, total - execution),
+                    "queue_seconds": queued,
                     "executed": executed,
                     "execution_seconds": execution,
                     "total_seconds": total,
                     "ids": {},
                 }
             )
+            self.sample_locked(now, observed_at)
+        return True
+
+    def sample_locked(self, now: float, observed_at: str) -> bool:
+        """Keep one recent-activity sample under `self.lock`, at most one every HEALTH_SAMPLE_SECONDS."""
+        if now - self.last_sample < HEALTH_SAMPLE_SECONDS:
+            return False
+        self.last_sample = now
+        self.history.append(
+            {
+                "observed_at": observed_at,
+                "elapsed_seconds": now - self.began,
+                "queue_depth": sum(1 for item in self.items.values() if "started" not in item) + len(self.thread_waits),
+                "finished": self.finished_count,
+                "responses": self.requests.get("responses", 0),
+                "provider_calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+            }
+        )
         return True
 
     def sample(self) -> bool:
         """Keep one recent-activity sample, at most one every HEALTH_SAMPLE_SECONDS, and return whether it was kept."""
         now = monotonic()
+        observed_at = datetime.now(UTC).isoformat()
         with self.lock:
-            if now - self.last_sample < HEALTH_SAMPLE_SECONDS:
-                return False
-            self.last_sample = now
-            self.history.append(
-                {
-                    "observed_at": datetime.now(UTC).isoformat(),
-                    "elapsed_seconds": now - self.began,
-                    "queue_depth": sum(1 for item in self.items.values() if "started" not in item) + len(self.thread_waits),
-                    "finished": self.finished_count,
-                    "responses": self.requests.get("responses", 0),
-                    "provider_calls": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                }
-            )
-        return True
+            kept = self.sample_locked(now, observed_at)
+        return kept
 
     def snapshot(self, status: dict, *, stopping: bool, http: dict, grpc: dict, refresh_seconds: float) -> dict:
         """The standard snapshot every Tapestry page shows, then the GetStatus fields in STATUS_FIELDS.
@@ -242,7 +283,9 @@ class EngramHealth:
         health check is not in it.
         """
         now = monotonic()
+        observed_at = datetime.now(UTC).isoformat()
         with self.lock:
+            self.sample_locked(now, observed_at)
             waiting = [item for item in self.items.values() if "started" not in item] + list(self.thread_waits.values())
             queue = sorted(
                 (
@@ -372,8 +415,25 @@ class CountedExecutor(ThreadPoolExecutor):
 
     def submit(self, fn, /, *args, **kwargs):
         token = self.metrics.thread_wait()
-        future = super().submit(self.metrics.thread_started, token, fn, *args, **kwargs)
+        try:
+            future = super().submit(self.metrics.thread_started, token, fn, *args, **kwargs)
+        except BaseException:
+            self.metrics.thread_cancelled(token, rejected_submit=True)
+            raise
+        if token:
+            future.add_done_callback(lambda done: self.metrics.thread_cancelled(token) if done.cancelled() else False)
         return future
+
+
+def http_socket_family(host: str):
+    """Select IPv6 or IPv4 socket family for a validated HTTP listen host."""
+    if host and host != "localhost":
+        try:
+            if ip_address(host).version == 6:
+                return socket_AF_INET6
+        except ValueError:
+            return HealthPageServer.address_family
+    return HealthPageServer.address_family
 
 
 class HealthPageServer(ThreadingHTTPServer):
@@ -383,6 +443,8 @@ class HealthPageServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple, owner):
         self.owner = owner
+        host = str(address[0]) if address else ""
+        self.address_family = http_socket_family(host)
         super().__init__(address, HealthPageHandler)
 
     def service_actions(self):

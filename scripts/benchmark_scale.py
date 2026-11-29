@@ -56,7 +56,7 @@ SCALE_ARTIFACT_PROVENANCE = {"source_label": "scale:benchmark", "caller_id": "en
 RECEIPTS = [10_000]
 
 
-def scale_engram_config(capacity: int, learn_user_facts: bool, sparse_enabled: bool) -> dict:
+def scale_engram_config(capacity: int, learn_human_facts: bool, sparse_enabled: bool) -> dict:
     """Build one scale engine configuration.
 
     Every scale engine disables polishing and lexical expansion so that only the measured
@@ -64,7 +64,7 @@ def scale_engram_config(capacity: int, learn_user_facts: bool, sparse_enabled: b
     """
     config = engram_config(
         capacity=capacity,
-        learn_user_facts=learn_user_facts,
+        learn_human_facts=learn_human_facts,
         sparse=sparse_config(enabled=sparse_enabled),
         polish_responses=False,
         use_lemmatization=False,
@@ -144,6 +144,8 @@ def sparse_outcome(core: EngramCore) -> dict:
 
 
 def artifact_scenarios(size: int, iterations: int) -> dict:
+    if size < iterations + 2:
+        raise ValueError("accepted-response sizes must be at least iterations + 2")
     # Two cores hold the same size accepted responses (size - 1 unrelated plus the target),
     # one with sparse retrieval enabled; each ledger is seeded like a long-running process's.
     cores = []
@@ -227,8 +229,8 @@ def pattern_scenarios(size: int, iterations: int) -> dict:
     # Two engines at capacity, each a catch-all plus size pattern statements: STATIC statements
     # to retire, and DYNAMIC ones with fact learning so a learning chat turn must evict.
     engines = []
-    for tier, learn_user_facts in ((Tier.STATIC, False), (Tier.DYNAMIC, True)):
-        engine = Engram(config=scale_engram_config(size + 1, learn_user_facts, False))
+    for tier, learn_human_facts in ((Tier.STATIC, False), (Tier.DYNAMIC, True)):
+        engine = Engram(config=scale_engram_config(size + 1, learn_human_facts, False))
         engine.store("Go on.", pattern="*", tier=Tier.STATIC)
         stored_ids = [engine.store(f"Scale reply {index}.", pattern=f"SCALE PATTERN {index} *", tier=tier) for index in range(size)]
         engines.append((engine, stored_ids))
@@ -430,8 +432,10 @@ def main(argv: tuple[str, ...] = ()) -> int:
         parser.error("iterations must be at least 3")
     if any(size < 2 for size in (*args.sizes, *args.pattern_sizes, *args.trim_sizes)):
         parser.error("sizes must be at least 2")
-    if any(size <= args.iterations for size in (*args.sizes, *args.pattern_sizes)):
-        parser.error("sizes must exceed the iteration count (each scenario also runs one warm-up)")
+    if any(size < args.iterations + 2 for size in args.sizes):
+        parser.error("accepted-response sizes must be at least iterations + 2 (target plus warm-up and measured retirements)")
+    if any(size <= args.iterations for size in args.pattern_sizes):
+        parser.error("pattern sizes must exceed the iteration count (each scenario also runs one warm-up)")
     FREEZE_GC[0] = not args.no_gc_freeze
     if args.receipts < 0:
         parser.error("receipts must not be negative")
