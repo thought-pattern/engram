@@ -115,7 +115,7 @@ def to_metadata_value(value: object, depth: int = 0) -> engram_pb2.MetadataValue
         )
         return encoded
     if isinstance(value, dict):
-        encoded = engram_pb2.MetadataValue(map_value=to_metadata_map(value, depth + 1))
+        encoded = engram_pb2.MetadataValue(map_value=to_metadata_map(value, depth))
         return encoded
     raise InvalidRequestError("metadata contains an unsupported value")
 
@@ -159,7 +159,7 @@ def decode_metadata_value(value: engram_pb2.MetadataValue, depth: int, item_coun
         items = [decode_metadata_value(item, depth + 1, item_count) for item in value.list_value.values]
         return items
     if selected_kind == "map_value":
-        mapped = decode_metadata_map(value.map_value, depth + 1, item_count)
+        mapped = decode_metadata_map(value.map_value, depth, item_count)
         return mapped
     raise InvalidRequestError("metadata value has no kind set")
 
