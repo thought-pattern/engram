@@ -403,7 +403,6 @@ class StandaloneSemanticResolver:
                 return result
             dimension = {
                 "semantic_input_too_large": "input_bytes",
-                "semantic_scan_budget": "semantic_scan_records",
                 "vector_result_budget": "vector_results",
                 "working_memory_budget": "working_memory_bytes",
             }.get(reason, "semantic_resources")
