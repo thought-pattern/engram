@@ -45,8 +45,8 @@ def test_grpc_lookup_exposes_the_core_result() -> None:
     named = learned(core, "support:grpc", PROPOSITION_ID)
     server = EngramGrpcServer(core, bind_address="127.0.0.1:0")
     channel = insecure_channel(server.start())
-    channel_ready_future(channel).result(timeout=5)
     try:
+        channel_ready_future(channel).result(timeout=5)
         stub = EngramServiceStub(channel)
         response = stub.ResponsesBySupport(engram_pb2.ResponsesBySupportRequest(record_ids=[PROPOSITION_ID]), timeout=5)
         result = json_format.MessageToDict(response, preserving_proto_field_name=True)

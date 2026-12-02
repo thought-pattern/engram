@@ -464,9 +464,16 @@ def test_relation_resolver_accepts_a_request_longer_than_a_predicate_label() -> 
     lease = validate_resolver_budget({name: frame.get("budget", {}).get(name, 0) for name in RESOLVER_BUDGET_FIELDS})
 
     result = StructuredGraphResolver(engine, lambda: START_NS).resolve(frame, lease)
+    candidates = result.get("candidates", ())
+    evidence = result.get("proposition_evidence", ())
 
     assert result.get("state", ResolverState.FAILED) == ResolverState.COMPLETED
-    assert graph.one_hop_calls
+    assert result.get("reason_code", "") == "relation_proposition_candidate"
+    assert graph.one_hop_calls == [("entity:ada-lovelace", "predicate:birth-place", 10, False)]
+    assert len(candidates) == 1
+    assert candidates[0].get("response", "") == "Ada Lovelace — birth place: London."
+    assert len(evidence) == 1
+    assert evidence[0].get("proposition_id", "") == "proposition:ada-birthplace"
 
 
 def test_relation_resolver_requests_history_and_keeps_open_bounds_as_evidence() -> None:

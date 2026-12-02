@@ -50,6 +50,7 @@ class FakeSemanticModel:
         return self.dimension
 
     def encode(self, texts, **kwargs):
+        """Return deterministic topic vectors and record each encoded text."""
         del kwargs
         self.encoded_texts.extend(texts)
         values = []
@@ -67,6 +68,7 @@ class FakeSemanticModel:
 
 
 def settings(tmp_path: Path, **changes) -> dict:
+    """Build a valid semantic configuration backed by a temporary local model directory."""
     model_path = tmp_path / "model"
     model_path.mkdir(parents=True, exist_ok=True)
     (model_path / "weights.bin").write_bytes(b"local-test-model")
@@ -328,6 +330,16 @@ def test_semantic_records_are_reused_only_while_an_artifact_is_unchanged(tmp_pat
             "retrieval": retrieval_representation("best sushi", ("japanese rolls",)),
         }
     )
+    sushi_v2 = validate_cached_response_artifact(
+        {
+            **SEMANTIC_ARTIFACT_FIELDS,
+            "statement_id": "sushi",
+            "generation": 2,
+            "response": "Dogs",
+            "query_identity": extract_standalone_identity("best dogs", TENANT_A_SCOPE),
+            "retrieval": retrieval_representation("best dogs", ("canine guide",)),
+        }
+    )
     cats = validate_cached_response_artifact(
         {
             **SEMANTIC_ARTIFACT_FIELDS,
@@ -345,8 +357,17 @@ def test_semantic_records_are_reused_only_while_an_artifact_is_unchanged(tmp_pat
     again = engine.semantic_candidates("japanese rolls", scope_key(namespace="tenant-a"), **options)
 
     assert again == first
+    assert [match.get("generation", 0) for match in first.get("matches", [])] == [1]
     # Only the query is encoded again; the artifact's records are reused.
     assert model.encoded_texts[encoded:] == ["japanese rolls"]
+
+    # Same statement_id at a new generation must rebuild records and refresh changed retrieval text.
+    engine.response_repository = ArtifactRepository((sushi_v2,))
+    updated = engine.semantic_candidates("canine guide", scope_key(namespace="tenant-a"), **options)
+    stale_query = engine.semantic_candidates("japanese rolls", scope_key(namespace="tenant-a"), **options)
+    assert [(match.get("statement_id", ""), match.get("generation", 0)) for match in updated.get("matches", [])] == [("sushi", 2)]
+    assert stale_query.get("matches", ()) == ()
+
     engine.response_repository = ArtifactRepository((cats,))
     replaced = engine.semantic_candidates("feline guide", scope_key(namespace="tenant-a"), **options)
     assert [match.get("statement_id", "") for match in replaced.get("matches", [])] == ["cats"]

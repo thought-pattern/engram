@@ -96,14 +96,14 @@ def test_same_object_propositions_use_only_comparable_supplied_trust_for_ranking
 
 
 @pytest_mark.parametrize(
-    ("cardinality", "reason", "conflict"),
+    ("cardinality", "reason", "expected_conflicts"),
     [
-        ("SINGLE", RelationSelectionReason.CONFLICT_SINGLE_VALUE, True),
-        ("MULTI", RelationSelectionReason.VALID_MULTI_VALUE, False),
-        ("UNKNOWN", RelationSelectionReason.CARDINALITY_UNKNOWN, False),
+        ("SINGLE", RelationSelectionReason.CONFLICT_SINGLE_VALUE, ("proposition:active", "proposition:paused")),
+        ("MULTI", RelationSelectionReason.VALID_MULTI_VALUE, ()),
+        ("UNKNOWN", RelationSelectionReason.CARDINALITY_UNKNOWN, ()),
     ],
 )
-def test_incompatible_objects_respect_supplied_predicate_cardinality(cardinality, reason, conflict) -> None:
+def test_incompatible_objects_respect_supplied_predicate_cardinality(cardinality, reason, expected_conflicts) -> None:
     first = relation_proposition_projection_from_graph_row({**ACTIVE_STATUS_ROW, "predicate_cardinality": cardinality})
     second = relation_proposition_projection_from_graph_row(
         {
@@ -121,7 +121,7 @@ def test_incompatible_objects_respect_supplied_predicate_cardinality(cardinality
     assert selection.get("direct_answer", False) is False
     assert selection.get("reason", RelationSelectionReason.NO_ELIGIBLE_PROPOSITION) == reason
     assert selection.get("evidence_proposition_ids", ()) == ("proposition:active", "proposition:paused")
-    assert bool(selection.get("conflict_proposition_ids", ())) is conflict
+    assert selection.get("conflict_proposition_ids", ()) == expected_conflicts
     assert selection.get("cardinality", PredicateCardinality.UNKNOWN) == PredicateCardinality(cardinality)
 
 

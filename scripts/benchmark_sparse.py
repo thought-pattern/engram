@@ -96,6 +96,7 @@ def internal_load(path: Path) -> dict:
 
 
 def internal_unfielded_bm25(artifacts: tuple[dict, ...]) -> object:
+    """Build an unfielded BM25 baseline search callable over benchmark artifacts."""
     documents = {}
     for artifact in artifacts:
         retrieval = artifact.get("retrieval", {})
@@ -150,6 +151,7 @@ class SqliteFtsIndex:
         self.page_bytes = page_size * page_count
 
     def search(self, text: str, limit: int) -> dict:
+        """Query the in-memory FTS5 table and return ranked statement scores."""
         tokens = tuple(dict.fromkeys(sparse_tokens(text)))
         if not tokens:
             result = {"complete": True, "reason": "", "ranking": []}
@@ -200,6 +202,7 @@ def internal_relevance(
     search: object,
     queries: list[object],
 ) -> dict:
+    """Score one sparse engine's recall, MRR, and negative candidate rate over queries."""
     if not callable(search):
         raise ValueError("sparse benchmark search must be callable")
     positive = 0
@@ -283,6 +286,7 @@ def internal_latency(
     queries: list[object],
     repeats: int,
 ) -> dict:
+    """Measure one sparse engine's query latency percentiles across repeated passes."""
     if not callable(search):
         raise ValueError("sparse benchmark search must be callable")
     samples = []
@@ -384,6 +388,7 @@ def scale_profile() -> dict:
 
 
 def benchmark(corpus_path: Path, repeats: int = 50, include_scale: bool = True) -> dict:
+    """Run sparse retrieval relevance, latency, and optional scale benchmarks."""
     if repeats < 20:
         raise ValueError("sparse benchmark requires at least 20 relevance repeats")
     corpus = internal_load(corpus_path)
@@ -452,9 +457,15 @@ def benchmark(corpus_path: Path, repeats: int = 50, include_scale: bool = True) 
         fts5.close()
     scale = scale_profile() if include_scale else {}
     selected_relevance = relevance.get("fielded_bm25", {})
+    selected_latency = latency.get("fielded_bm25", {})
     reference_cases = relevance.get("fielded_bm25_rebuild", {}).get("cases", [])
     verdicts = {
         "selected_cases_complete": selected_relevance.get("incomplete_cases", 0) == 0,
+        "selected_latency_complete": (
+            cold_build.get("incomplete_samples", 0) == 0
+            and selected_latency.get("incomplete_samples", 0) == 0
+            and selected_latency.get("samples", 0) == repeats * len(queries)
+        ),
         "indexed_matches_rebuild": selected_relevance.get("cases", []) == reference_cases,
         "positive_top1_recall": selected_relevance.get("top1_recall", 0.0) >= float(gates.get("minimum_positive_top1_recall", 0.0)),
         "positive_recall_at_5": selected_relevance.get("recall_at_5", 0.0) >= float(gates.get("minimum_positive_recall_at_5", 0.0)),

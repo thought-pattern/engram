@@ -205,6 +205,32 @@ def admit_proposition_evidence(assembly: dict, raw_proposition_records: tuple, e
             package_proposition_evidence(assembly, screened, remaining_working_memory)
 
 
+def record_revalidation_identity(record: dict) -> tuple:
+    """Return one exact cache key over a Proposition evidence record and all of its path steps."""
+    refs = record.get("canonical_references", {})
+    primary = (
+        record.get("proposition_id", ""),
+        refs.get("subject_entity_id", ""),
+        refs.get("predicate_id", ""),
+        refs.get("object_entity_id", ""),
+    )
+    steps = tuple(
+        (
+            (
+                step.get("proposition_id", ""),
+                step.get("subject_entity_id", ""),
+                step.get("predicate_id", ""),
+                step.get("object_entity_id", ""),
+            )
+            if isinstance(step, dict)
+            else (step,)
+        )
+        for step in record.get("path", ())
+    )
+    result = (primary, steps)
+    return result
+
+
 def screen_proposition_evidence(assembly: dict, raw_proposition_records: tuple, evidence_policy: dict) -> dict:
     """Canonicalize the records, require them bound to the current frame, and apply the usefulness policy."""
     frame = assembly.get("frame", {})
@@ -220,6 +246,7 @@ def screen_proposition_evidence(assembly: dict, raw_proposition_records: tuple, 
     included_records = []
     reason_counts: dict[str, int] = {}
     checked_propositions = dict(assembly.get("decision", {}).get("checked_propositions", {}))
+    checked_records: dict[tuple, bool] = {}
     orchestrator = assembly.get("orchestrator", ())
     authority = getattr(getattr(orchestrator, "internal_fusion", ()), "internal_authority", ())
     for record in normalized_records:
@@ -229,17 +256,14 @@ def screen_proposition_evidence(assembly: dict, raw_proposition_records: tuple, 
             *(step if isinstance(step, str) else step.get("proposition_id", "") for step in record.get("path", ())),
         )
         stale = any(pid in checked_propositions and not checked_propositions.get(pid, False) for pid in record_ids if pid)
-        if (
-            not stale
-            and any(pid not in checked_propositions for pid in record_ids if pid)
-            and isinstance(authority, EngramCandidateAuthority)
-            and bool(authority.internal_engram.graph_client)
-        ):
-            is_current = authority.proposition_record_current(record, frame)
-            for pid in record_ids:
-                if pid and pid not in checked_propositions:
-                    checked_propositions[pid] = is_current
-            stale = not is_current
+        if not stale and any(pid not in checked_propositions for pid in record_ids if pid):
+            record_key = record_revalidation_identity(record)
+            if record_key in checked_records:
+                stale = not checked_records.get(record_key, False)
+            elif isinstance(authority, EngramCandidateAuthority) and bool(authority.internal_engram.graph_client):
+                is_current = authority.proposition_record_current(record, frame)
+                checked_records[record_key] = is_current
+                stale = not is_current
         if stale:
             reason_counts["proposition_revalidation_failed"] = reason_counts.get("proposition_revalidation_failed", 0) + 1
             continue

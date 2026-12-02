@@ -22,6 +22,7 @@ from engram.feedback import (
 )
 from engram.feedback_store import FeedbackStore
 from engram.feedback_values import canonical_fingerprint, constraint_fingerprint
+from engram.fusion import CandidateFusionEngine, EngramCandidateAuthority, fusion_policy, policy_fingerprint
 from engram.identity import extract_standalone_identity, retrieval_representation, scope_key
 from engram.mutations import mutation_receipt_to_dict
 from engram.negative_resolution import NegativeResolutionStore, validate_negative_resolution_key
@@ -479,6 +480,54 @@ def test_policy_feedback_suppresses_only_matching_namespace_and_policy_partition
     fusion_report = suppressed.get("frame_diagnostics", {}).get("fusion", {})
     eligibility = fusion_report.get("candidates", ())[0].get("eligibility", {})
     assert eligibility.get("reason_codes", ()) == ("feedback_policy_suppressed",)
+
+    # The same statement identifier in a different namespace partition stays unsuppressed.
+    other_scope = scope_key(namespace="tenant-b")
+    other_namespace_engine = Engram()
+    other_namespace_engine.feedback_store = engine.feedback_store
+    other_namespace_engine.response_repository = ArtifactRepository(
+        (
+            validate_cached_response_artifact(
+                {
+                    **ENGRAM_ARTIFACT_FIELDS,
+                    "scope": other_scope,
+                    "query_identity": extract_standalone_identity("What is Engram?", other_scope),
+                }
+            ),
+        )
+    )
+    other_namespace_core = EngramCore(other_namespace_engine, clock=lambda: NOW)
+    other_namespace = other_namespace_core.resolve_request(
+        "What is Engram?",
+        "resolution-policy-other-namespace",
+        namespace="tenant-b",
+        configured_resolvers=("exact",),
+        accept_exact=True,
+    )
+    assert other_namespace.get("outcome", ResolutionOutcome.MISS) == ResolutionOutcome.ANSWER
+    assert other_namespace.get("selected_candidate", {}).get("statement_id", "") == statement_id
+
+    # The same statement identifier and namespace under a different fusion policy partition stays unsuppressed.
+    other_policy_core = EngramCore(engine, clock=lambda: NOW)
+    other_fusion_policy = fusion_policy(answer_threshold=0.80)
+    other_policy_core.resolution_orchestrator.internal_fusion = CandidateFusionEngine(
+        policy=other_fusion_policy,
+        authority=EngramCandidateAuthority(
+            engine,
+            feedback_store=engine.feedback_store,
+            policy_fingerprint_value=policy_fingerprint(other_fusion_policy),
+        ),
+        reranker=other_policy_core.resolution_orchestrator.internal_fusion.internal_reranker,
+    )
+    other_policy = other_policy_core.resolve_request(
+        "What is Engram?",
+        "resolution-policy-other-policy",
+        namespace="tenant-a",
+        configured_resolvers=("exact",),
+        accept_exact=True,
+    )
+    assert other_policy.get("outcome", ResolutionOutcome.MISS) == ResolutionOutcome.ANSWER
+    assert other_policy.get("selected_candidate", {}).get("statement_id", "") == statement_id
 
 
 def test_feedback_history_is_produced_for_fusion_without_weakening_hard_gates() -> None:

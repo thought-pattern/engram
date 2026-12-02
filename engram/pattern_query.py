@@ -257,6 +257,7 @@ def pattern_query(
         turn_dialogue_acts.append(sentence_act)
         turn_entities.extend(sentence_entities)
 
+        selected: dict = {}
         with engram.statement_lock:
             # ``sentence`` was already expanded before it was split. Expanding
             # it again would apply a custom substitution twice.
@@ -267,6 +268,12 @@ def pattern_query(
                 topic=engram.expand_for_match(topic),
                 include_spans=True,
             )
+            if scoped_match:
+                match_owner, result = scoped_match
+                _, _, _, _, matched_pattern, matched_topic, matched_that, _ = result
+                # Resolve the winning statement before learning publishes new facts,
+                # so a newly learned replacement cannot answer the sentence that taught it.
+                selected = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
 
         # Fact admission belongs to the observed human turn, not to the
         # availability of a scripted response. Match first so a newly
@@ -276,49 +283,44 @@ def pattern_query(
             engram.learn_fact(fact, introduced_by_human_id=speaker)
 
         sentence_candidate: dict = {}
-        if scoped_match:
-            match_owner, result = scoped_match
-            _, captured, thatstars, topicstars, matched_pattern, matched_topic, matched_that, star_spans = result
+        if scoped_match and selected:
+            _, result = scoped_match
+            _, captured, thatstars, topicstars, _, _, _, star_spans = result
             captured = restore_capture_case(captured, sentence, spans=star_spans)
 
-            # Find the statement carrying this (pattern, topic, that).
-            # Among duplicates the highest priority wins, ties going to
-            # the earliest stored.
             with engram.mutation_lock, engram.statement_lock:
-                selected = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
-                if selected:
-                    response_state = {"unknown": False}
-                    render_info = {"interpolated": False}
-                    final_response = engram.process_statement_template(
-                        selected,
-                        captured,
-                        sentence,
-                        session,
-                        thatstars=thatstars,
-                        topicstars=topicstars,
-                        that=that,
-                        topic=topic,
-                        evaluation_time=selected_evaluation_time,
-                        speaker=speaker,
-                        response_state=response_state,
-                        render_info=render_info,
-                    )
-                    authored_text = selected.get("text", "") if not selected.get("template", {}) else ""
-                    learned_capture = bool(selected.get("introduced_by_human_id", "")) and bool(selected.get("template", {}))
-                    interpolated = render_info.get("interpolated", False) or learned_capture
-                    if (
-                        engram.config.get("polish_responses", False)
-                        and interpolated
-                        and (not authored_text or final_response != authored_text)
-                    ):
-                        final_response = polish_response(final_response)
-                    sentence_candidate = {
-                        "statement": selected,
-                        "captured": captured,
-                        "response": final_response,
-                        "dialogue_act": sentence_act,
-                        "unknown": response_state.get("unknown", False),
-                    }
+                response_state = {"unknown": False}
+                render_info = {"interpolated": False}
+                final_response = engram.process_statement_template(
+                    selected,
+                    captured,
+                    sentence,
+                    session,
+                    thatstars=thatstars,
+                    topicstars=topicstars,
+                    that=that,
+                    topic=topic,
+                    evaluation_time=selected_evaluation_time,
+                    speaker=speaker,
+                    response_state=response_state,
+                    render_info=render_info,
+                )
+                authored_text = selected.get("text", "") if not selected.get("template", {}) else ""
+                learned_capture = bool(selected.get("introduced_by_human_id", "")) and bool(selected.get("template", {}))
+                interpolated = render_info.get("interpolated", False) or learned_capture
+                if (
+                    engram.config.get("polish_responses", False)
+                    and interpolated
+                    and (not authored_text or final_response != authored_text)
+                ):
+                    final_response = polish_response(final_response)
+                sentence_candidate = {
+                    "statement": selected,
+                    "captured": captured,
+                    "response": final_response,
+                    "dialogue_act": sentence_act,
+                    "unknown": response_state.get("unknown", False),
+                }
 
         graph_needed = (
             include_graph

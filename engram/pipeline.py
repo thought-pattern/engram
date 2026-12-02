@@ -209,8 +209,7 @@ def respond(
     if pattern_result:
         stmt, captured, response = pattern_result
         matched_pattern = stmt.get("pattern", "")
-        is_fallback = not stmt and response == engram.config.get("fallback_response", "")
-        if response and not is_fallback:
+        if response:
             source = "pattern" if stmt else "graph"
             tier1 = {
                 "response": response,

@@ -276,6 +276,7 @@ def match_first(matchers: tuple, text: str, that: str = "", topic: str = "", *, 
                     mode,
                     sources,
                     include_spans=include_spans,
+                    skip_pure_wildcard=True,
                 )
             )
             if found:
@@ -755,6 +756,7 @@ class PatternMatcher:
         sources: tuple[list[str], list[str], list[str]],
         *,
         include_spans: bool = False,
+        skip_pure_wildcard: bool = False,
     ) -> tuple:
         """Walk the pattern, then its that segment, then its topic segment.
 
@@ -767,7 +769,14 @@ class PatternMatcher:
 
                 def on_that(that_node: GraphNode, thatstars: list[tuple[int, int]]) -> tuple:
                     found = self.topic_category(
-                        that_node, stars, thatstars, topic_words, mode, sources, include_spans=include_spans
+                        that_node,
+                        stars,
+                        thatstars,
+                        topic_words,
+                        mode,
+                        sources,
+                        include_spans=include_spans,
+                        skip_pure_wildcard=skip_pure_wildcard,
                     )
                     return found
 
@@ -775,7 +784,16 @@ class PatternMatcher:
                 matched_that = self.walk(that_root, that_words, 0, [], mode, on_that, set())
                 if matched_that:
                     return matched_that
-            found = self.topic_category(node, stars, [], topic_words, mode, sources, include_spans=include_spans)
+            found = self.topic_category(
+                node,
+                stars,
+                [],
+                topic_words,
+                mode,
+                sources,
+                include_spans=include_spans,
+                skip_pure_wildcard=skip_pure_wildcard,
+            )
             return found
 
         found = self.walk(self.default_trie, words, 0, [], mode, on_pattern, set())
@@ -791,19 +809,36 @@ class PatternMatcher:
         sources: tuple[list[str], list[str], list[str]],
         *,
         include_spans: bool = False,
+        skip_pure_wildcard: bool = False,
     ) -> tuple:
         """Take the category below a pattern or that leaf; a matching topic beats no topic."""
         if "topic" in node.segments:
 
             def on_topic(topic_node: GraphNode, topicstars: list[tuple[int, int]]) -> tuple:
-                taken = self.take_category(topic_node, stars, thatstars, topicstars, sources, include_spans=include_spans)
+                taken = self.take_category(
+                    topic_node,
+                    stars,
+                    thatstars,
+                    topicstars,
+                    sources,
+                    include_spans=include_spans,
+                    skip_pure_wildcard=skip_pure_wildcard,
+                )
                 return taken
 
             topic_root = node.segments.get("topic", EMPTY_GRAPH_NODE)
             found = self.walk(topic_root, topic_words, 0, [], mode, on_topic, set())
             if found:
                 return found
-        taken = self.take_category(node, stars, thatstars, [], sources, include_spans=include_spans)
+        taken = self.take_category(
+            node,
+            stars,
+            thatstars,
+            [],
+            sources,
+            include_spans=include_spans,
+            skip_pure_wildcard=skip_pure_wildcard,
+        )
         return taken
 
     def take_category(
@@ -815,10 +850,14 @@ class PatternMatcher:
         sources: tuple[list[str], list[str], list[str]],
         *,
         include_spans: bool = False,
+        skip_pure_wildcard: bool = False,
     ) -> tuple:
         """Return the match tuple for a leaf category, or empty when the leaf is bare."""
         category = node.category
         if not category:
+            result = ()
+            return result
+        if skip_pure_wildcard and is_pure_wildcard(category.get("pattern", "")):
             result = ()
             return result
         words, that_words, topic_words = sources

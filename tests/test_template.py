@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from engram.template import TemplateProcessor, get_input, get_map, get_response, get_star, template_context
+from engram.template import TEMPLATE_RANDOM, TemplateProcessor, get_input, get_map, get_response, get_star, template_context
 
 
 def test_template_context_get_star():
@@ -165,16 +165,34 @@ def test_template_processor_basic_map_lookup():
 
 
 def test_template_processor_random_random_selection():
-    """Test random selects from list."""
+    """Test random selects only from the supplied list and exercises each choice deterministically."""
     processor = TemplateProcessor()
     ctx = template_context()
     choices = ["Hi!", "Hello!", "Hey!"]
-    results = set()
+
+    class FixedChoice:
+        """Deterministic choice generator selecting one fixed index."""
+
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        def choice(self, items: list) -> object:
+            return items[self.index]
+
+    selected_values = []
+    for index, expected in enumerate(choices):
+        token = TEMPLATE_RANDOM.set(FixedChoice(index))
+        try:
+            selected = processor.process({"random": choices}, ctx)
+        finally:
+            TEMPLATE_RANDOM.reset(token)
+        assert selected == expected
+        selected_values.append(selected)
+    assert selected_values == choices
+
     for _ in range(50):
         result = processor.process({"random": choices}, ctx)
-        results.add(result)
-    # Should see at least 2 different results
-    assert len(results) >= 2
+        assert result in choices
 
 
 def test_template_processor_random_random_with_template():

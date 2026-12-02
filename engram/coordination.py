@@ -82,6 +82,10 @@ def validate_coordinated_mutation_candidate(value: object, trusted_artifacts: ob
     )
     if actual_snapshot != expected_ledger.snapshot():
         raise ConflictError("coordinated mutation receipt ledger does not match candidate receipt")
+    before_repository = before.get("repository", {})
+    after_repository = after.get("repository", {})
+    compared = set(before_repository.get("artifacts", {})) | set(after_repository.get("artifacts", {}))
+    verify_repository_receipt_changes(before_repository, after_repository, compared, receipt)
     result: dict = {
         "before": before,
         "after": after,
@@ -129,6 +133,31 @@ def artifact_generation_changes(before: dict, after: dict, statement_ids: set) -
             changes.append((statement_id, before_generation, after_generation))
     result = tuple(changes)
     return result
+
+
+def verify_repository_receipt_changes(
+    before_repository: dict,
+    after_repository: dict,
+    compared: set,
+    receipt: dict,
+) -> tuple[tuple[str, int, int], ...]:
+    """Verify state_generation progression and that receipt affected_generations match repository changes."""
+    changes = artifact_generation_changes(before_repository, after_repository, compared)
+    repository_changed = bool(changes)
+    before_generation = before_repository.get("state_generation", 0)
+    candidate_generation = after_repository.get("state_generation", 0)
+    if repository_changed:
+        if candidate_generation != before_generation + 1:
+            raise ConflictError("changed repository candidate must advance state_generation by one")
+    elif candidate_generation != before_generation:
+        raise ConflictError("unchanged repository candidate must retain state_generation")
+    expected_changes = tuple(
+        (change.get("statement_id", ""), change.get("before_generation", 0), change.get("after_generation", 0))
+        for change in receipt.get("affected_generations", ())
+    )
+    if changes != expected_changes:
+        raise ConflictError("mutation receipt affected generations do not match repository changes")
+    return changes
 
 
 def planned_candidate_unchanged(candidate: dict, changed_ids: set, record: dict) -> bool:
@@ -189,8 +218,8 @@ def roll_back_publication(
             coordinator.repository.restore_trusted(live_repository, changed, changed_known=True)
         else:
             coordinator.repository.restore_trusted(live_repository)
-        coordinator.publication_hook(before)
         coordinator.mutation_receipts.replace_from_snapshot(before_receipts)
+        coordinator.publication_hook(before)
     except Exception as err:
         logger.error("Cache mutation publication failed", exc_info=publication_error)
         logger.error("Cache mutation rollback failed", exc_info=err)
@@ -311,21 +340,13 @@ class AtomicMutationCoordinator:
                 # Built by the repository from this live state; only the planned IDs can differ.
                 validated_repository_candidate = repository_candidate
                 compared = planned.get("changed", set())
-            changes = artifact_generation_changes(before_repository, validated_repository_candidate, compared)
-            repository_changed = bool(changes)
-            before_generation = before_repository.get("state_generation", 0)
-            candidate_generation = validated_repository_candidate.get("state_generation", 0)
-            if repository_changed:
-                if candidate_generation != before_generation + 1:
-                    raise ConflictError("changed repository candidate must advance state_generation by one")
-            elif candidate_generation != before_generation:
-                raise ConflictError("unchanged repository candidate must retain state_generation")
-            expected_changes = tuple(
-                (change.get("statement_id", ""), change.get("before_generation", 0), change.get("after_generation", 0))
-                for change in validated_receipt.get("affected_generations", ())
+            changes = verify_repository_receipt_changes(
+                before_repository,
+                validated_repository_candidate,
+                compared,
+                validated_receipt,
             )
-            if changes != expected_changes:
-                raise ConflictError("mutation receipt affected generations do not match repository changes")
+            candidate_generation = validated_repository_candidate.get("state_generation", 0)
             receipts = before_receipts.clone()
             receipts.record(validated_receipt)
             isolated_after_repository = deepcopy(validated_repository_candidate)
@@ -400,8 +421,8 @@ class AtomicMutationCoordinator:
                     self.repository.replace_trusted(after_repository, live_generation, changed, changed_known=True)
                 elif repository_changed:
                     self.repository.replace_trusted(after_repository, live_generation)
-                self.publication_hook(after)
                 self.mutation_receipts.replace_from_snapshot(after_receipts)
+                self.publication_hook(after)
             except Exception as err:
                 roll_back_publication(self, live_repository, changed, changed_known, before, before_receipts, err)
                 logger.error("Cache mutation publication failed and was rolled back", exc_info=err)

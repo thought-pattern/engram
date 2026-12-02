@@ -182,10 +182,10 @@ def select_scored(
     if not values:
         result = canonical_resolution(CanonicalResolutionStatus.MISS)
         return result
-    ordered = sorted(values.items(), key=lambda item: (-item[1][0], item[0]))[:MAX_RELATION_CANDIDATES]
+    ordered = sorted(values.items(), key=lambda item: (-round(item[1][0], 9), item[0]))[:MAX_RELATION_CANDIDATES]
     candidate_ids = tuple(sorted(item[0] for item in ordered))
     best_id, (best_score, best_label, best_type, best_evidence) = ordered[0]
-    if len(ordered) > 1 and best_score - ordered[1][1][0] <= 0.05:
+    if len(ordered) > 1 and round(best_score - ordered[1][1][0], 9) <= 0.05:
         result = canonical_resolution(
             CanonicalResolutionStatus.AMBIGUOUS,
             candidate_ids=candidate_ids,
@@ -247,7 +247,7 @@ def resolve_canonical_subject(
             base = 1.0 if normalized == label else 0.92 if normalized in aliases else 0.0
             if not base:
                 continue
-            score = max(0.0, base - penalty)
+            score = round(max(0.0, base - penalty), 9)
             prior = scored.get(canonical_id, ())
             evidence_values = {evidence, "primary_label" if base == 1.0 else "alias"}
             if prior and prior[0] >= score:
@@ -355,7 +355,7 @@ def resolve_canonical_predicate(
                 if expected != ExpectedObjectType.UNKNOWN and object_type != ExpectedObjectType.UNKNOWN and expected != object_type
                 else 0.0
             )
-            score = max(0.0, base - penalty - type_penalty)
+            score = round(max(0.0, base - penalty - type_penalty), 9)
             prior = scored.get(row_id, ())
             evidence_values = {evidence, "predicate_label" if base == 1.0 else "predicate_synonym"}
             if prior and prior[0] >= score:

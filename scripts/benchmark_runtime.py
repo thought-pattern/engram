@@ -86,6 +86,7 @@ def internal_percentile(samples: list[float], fraction: float) -> float:
 
 
 def internal_measure(operation: object, iterations: int) -> dict:
+    """Measure one callable across iterations and return millisecond percentiles."""
     if not callable(operation):
         raise ValueError("benchmark operation must be callable")
     samples = []
@@ -105,6 +106,7 @@ def internal_measure(operation: object, iterations: int) -> dict:
 
 
 def artifact_result(corpus_size: int, iterations: int) -> dict:
+    """Measure artifact lookup latency and memory use at one corpus size."""
     # Corpus construction is traced in isolation: corpus_size - 1 unrelated artifacts and one target.
     gc_collect()
     with TracedMemoryScope() as artifact_scope:
@@ -198,6 +200,7 @@ def artifact_result(corpus_size: int, iterations: int) -> dict:
 
 
 def vector_result(corpus_size: int, support_fanout: int, iterations: int) -> dict:
+    """Measure support-vector proposal latency and validate support-linked results."""
     proposition_id = "prp_" + "a" * 64
     # Corpus construction is traced in isolation: unrelated artifacts plus support_fanout artifacts
     # citing the one Proposition the synthetic vector graph returns.
@@ -279,8 +282,10 @@ def vector_result(corpus_size: int, support_fanout: int, iterations: int) -> dic
         del artifacts
         current_bytes, peak_bytes = vector_scope.read()
     memory = {"current_bytes": current_bytes, "peak_bytes": peak_bytes}
+    expected_candidate_count = min(support_fanout, 10)
+    expected_supported_ids = {f"runtime-vector-supported-{index}" for index in range(support_fanout)}
     sequence = [0]
-    candidate_counts = []
+    candidate_ids_by_iteration = []
 
     def propose() -> dict:
         request_id = f"vector-{corpus_size}-{support_fanout}-{sequence[0]}"
@@ -292,15 +297,28 @@ def vector_result(corpus_size: int, support_fanout: int, iterations: int) -> dic
             context_fingerprint="runtime",
             limit=10,
         )
-        candidate_counts.append(len(proposal.get("candidates", [])))
+        candidate_ids_by_iteration.append(tuple(candidate.get("statement_id", "") for candidate in proposal.get("candidates", [])))
         return proposal
 
     latency = internal_measure(propose, iterations)
+    for returned_ids in candidate_ids_by_iteration:
+        if (
+            len(returned_ids) != expected_candidate_count
+            or len(set(returned_ids)) != expected_candidate_count
+            or not set(returned_ids).issubset(expected_supported_ids)
+        ):
+            raise ValueError(
+                "support-vector benchmark returned unexpected candidates: "
+                f"expected {expected_candidate_count} support-linked artifacts, got {returned_ids}"
+            )
+    candidate_counts = [len(returned_ids) for returned_ids in candidate_ids_by_iteration]
     result = {
         "corpus_size": corpus_size,
         "support_fanout": support_fanout,
         "returned_candidate_limit": 10,
-        "candidate_count_stable": len(set(candidate_counts)) == 1,
+        "expected_candidate_count": expected_candidate_count,
+        "candidate_count_stable": len(set(candidate_counts)) == 1 and candidate_counts[0] == expected_candidate_count,
+        "candidate_identities_stable": len(set(candidate_ids_by_iteration)) == 1,
         "observed_candidate_count": candidate_counts[0] if candidate_counts else 0,
         "memory": memory,
         "proposal": latency,
@@ -309,6 +327,7 @@ def vector_result(corpus_size: int, support_fanout: int, iterations: int) -> dic
 
 
 def startup_result(iterations: int) -> dict:
+    """Measure warm and cold offline Engram startup latencies."""
     warm_iterations = max(5, iterations)
     cold_iterations = max(3, min(5, iterations // 5))
     # Warm construction uses the 100-artifact benchmark profile (capacity 110).
@@ -341,6 +360,7 @@ def reported(label: str, operation: object):
 
 
 def run_benchmark(sizes: list[int], fanouts: list[int], iterations: int) -> dict:
+    """Run startup, artifact lookup, and support-vector runtime benchmarks."""
     artifact_lookup = [
         reported(
             f"artifact lookup corpus_size={size}",

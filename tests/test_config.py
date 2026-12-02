@@ -107,6 +107,8 @@ def test_engram_config_graph_vector_config() -> None:
     )
 
     assert config.get("vector_enabled", False) is True
+    assert config.get("vector_index_name", "") == "proposition_embeddings"
+    assert config.get("vector_model_path", "") == "/models/minilm"
     assert config.get("vector_limit", 0) == 75
     assert config.get("vector_support_scan_limit", 0) == 50000
     assert config.get("vector_min_similarity", 0.0) == 0.52
@@ -223,9 +225,12 @@ def test_both_sources_load_with_the_graph_off_and_on(tmp_path, graph) -> None:
     from_host = config_from_dict({"graph": graph})
 
     expected_enabled = graph.get("enabled", graph_config().get("enabled", True))
+    expected_model_path = graph.get("vector_model_path", "")
     assert from_file.get("graph", {}) == from_host.get("graph", {})
     assert from_host.get("graph", {}).get("enabled", not expected_enabled) is expected_enabled
     assert from_host.get("graph", {}).get("vector_enabled", False) is graph.get("vector_enabled", False)
+    assert from_file.get("graph", {}).get("vector_model_path", "-") == expected_model_path
+    assert from_host.get("graph", {}).get("vector_model_path", "-") == expected_model_path
 
 
 def test_example_config_leaves_the_graph_at_its_code_default() -> None:

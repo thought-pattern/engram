@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from threading import Event as threading_Event, Thread as threading_Thread
+from threading import Event as threading_Event, Thread as threading_Thread, get_ident as threading_get_ident
 
 from pytest import mark as pytest_mark, raises as pytest_raises
 
@@ -701,7 +701,7 @@ def test_close_is_idempotent_and_blocks_subsequent_operations() -> None:
         core.add_fact("A fact after closure.")
 
 
-def test_close_waits_for_an_active_core_operation() -> None:
+def test_close_waits_for_an_active_core_operation(monkeypatch) -> None:
     engram = Engram()
     engram.store("Hello!", pattern="HELLO", tier=Tier.STATIC)
     core = EngramCore(engram)
@@ -710,6 +710,31 @@ def test_close_waits_for_an_active_core_operation() -> None:
     original_send = runtime.send
     entered = threading_Event()
     release = threading_Event()
+    close_entered_wait = threading_Event()
+    close_progress = threading_Event()
+    close_thread_id = [0]
+    real_condition = core.resolution_condition
+
+    class ObservedCondition:
+        """Signal when shutdown enters the condition wait while work is active."""
+
+        def __enter__(self):
+            if threading_get_ident() == close_thread_id[0]:
+                close_entered_wait.set()
+                close_progress.set()
+            return real_condition.__enter__()
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return real_condition.__exit__(exc_type, exc_value, traceback)
+
+        def wait(self, timeout=None):
+            if threading_get_ident() == close_thread_id[0]:
+                close_entered_wait.set()
+                close_progress.set()
+            return real_condition.wait(timeout)
+
+        def notify_all(self) -> None:
+            real_condition.notify_all()
 
     def delayed_send(text: object) -> dict:
         entered.set()
@@ -717,13 +742,28 @@ def test_close_waits_for_an_active_core_operation() -> None:
         result = original_send(text)
         return result
 
+    def run_close() -> bool:
+        close_thread_id[0] = threading_get_ident()
+        try:
+            closed = core.close()
+            return closed
+        finally:
+            close_progress.set()
+
+    monkeypatch.setattr(core, "resolution_condition", ObservedCondition())
     runtime.send = delayed_send
     with ThreadPoolExecutor(max_workers=2) as executor:
         chat_future = executor.submit(core.chat, "Alice", "hello")
-        assert entered.wait(timeout=5)
-        close_future = executor.submit(core.close)
-        assert close_future.done() is False
-        release.set()
+        try:
+            assert entered.wait(timeout=5)
+            close_future = executor.submit(run_close)
+            assert close_progress.wait(timeout=5)
+            assert close_entered_wait.is_set() is True
+            assert chat_future.done() is False
+            assert close_future.done() is False
+            assert core.status().get("state", "") != "closed"
+        finally:
+            release.set()
         assert chat_future.result(timeout=5).get("response", "") == "Hello!"
         assert close_future.result(timeout=5) is True
 

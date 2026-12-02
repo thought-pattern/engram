@@ -73,6 +73,7 @@ def percentile(values: list[float], fraction: float) -> float:
 
 
 def check_case(plugin_name: str, case: dict) -> tuple[bool, dict]:
+    """Evaluate one corpus case against a utility plugin and verify determinism."""
     started = time_perf_counter_ns()
     outcome = evaluate_named_utility(case.get("input", ""), plugin_name)
     elapsed_ms = (time_perf_counter_ns() - started) / 1_000_000
@@ -97,6 +98,7 @@ def check_case(plugin_name: str, case: dict) -> tuple[bool, dict]:
 
 
 def property_checks(plugin_name: str) -> dict:
+    """Run algebraic and round-trip property checks for one utility plugin."""
     if plugin_name == "arithmetic":
         first = evaluate_named_utility("calculate 319 + 71", plugin_name).get("response", "")
         second = evaluate_named_utility("calculate 71 + 319", plugin_name).get("response", "")
@@ -133,6 +135,7 @@ def property_checks(plugin_name: str) -> dict:
 
 
 def fuzz_plugin(plugin_name: str, count: int) -> dict:
+    """Run deterministic fuzz cases against one utility plugin and report failures."""
     randomizer = random_Random(f"section14:{plugin_name}")
     alphabet = string_ascii_letters + string_digits + string_punctuation + " \t"
     statuses = {}
@@ -140,6 +143,7 @@ def fuzz_plugin(plugin_name: str, count: int) -> dict:
     oversized_output = 0
     contract_violations = 0
     canonical_replay_failures = 0
+    failed_cases = 0
     latencies = []
     for _ in range(count):
         suffix = "".join(randomizer.choice(alphabet) for _ in range(randomizer.randint(0, 256)))
@@ -148,31 +152,42 @@ def fuzz_plugin(plugin_name: str, count: int) -> dict:
         latencies.append((time_perf_counter_ns() - started) / 1_000_000)
         status = result.get("status", "")
         statuses[status] = statuses.get(status, 0) + 1
-        failed += int(status == "failed")
-        oversized_output += int(len(result.get("response", "").encode("utf-8")) > UTILITY_MAX_OUTPUT_BYTES)
+        case_failed = False
+        if status == "failed":
+            failed += 1
+            case_failed = True
+        if len(result.get("response", "").encode("utf-8")) > UTILITY_MAX_OUTPUT_BYTES:
+            oversized_output += 1
+            case_failed = True
         repeated = evaluate_named_utility(FUZZ_PREFIXES.get(plugin_name, "") + suffix, plugin_name)
         if repeated != result or status not in {"resolved", "rejected"}:
             contract_violations += 1
+            case_failed = True
         elif status == "resolved":
             canonical = evaluate_named_utility(result.get("canonical_input", ""), plugin_name)
             if canonical.get("status", "") != "resolved" or canonical.get("response", "") != result.get("response", ""):
                 canonical_replay_failures += 1
+                case_failed = True
         elif result.get("response", "") or result.get("canonical_input", "") or not result.get("error_code", ""):
             contract_violations += 1
+            case_failed = True
+        failed_cases += int(case_failed)
     result = {
         "case_count": count,
         "statuses": statuses,
+        "failed_case_count": failed_cases,
         "unexpected_failure_count": failed,
         "oversized_output_count": oversized_output,
         "contract_violation_count": contract_violations,
         "canonical_replay_failure_count": canonical_replay_failures,
         "p95_latency_ms": percentile(latencies, 0.95),
-        "passed": failed == 0 and oversized_output == 0 and contract_violations == 0 and canonical_replay_failures == 0,
+        "passed": failed_cases == 0,
     }
     return result
 
 
 def forbidden_execution_calls() -> list[dict]:
+    """Scan engram/utilities.py for forbidden dynamic execution calls."""
     source_path = Path("engram/utilities.py")
     tree = ast_parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
     forbidden = []
@@ -206,6 +221,7 @@ def require_utility_gates(gates: object) -> dict:
 
 
 def evaluate_plugin(plugin_name: str, specification: dict, gates: dict, fuzz_cases: int, source_state: dict) -> dict:
+    """Evaluate conformance, held-out, threat, property, and fuzz gates for one utility plugin."""
     validated_gates = require_utility_gates(gates)
     partitions = {}
     all_latencies = []
@@ -236,8 +252,7 @@ def evaluate_plugin(plugin_name: str, specification: dict, gates: dict, fuzz_cas
     threat_passed = all(name in threat and threat.get(name, "") == value for name, value in threat_expected.items())
     fuzz = fuzz_plugin(plugin_name, fuzz_cases)
     properties = property_checks(plugin_name)
-    fuzz_failure_fields = ("unexpected_failure_count", "contract_violation_count", "canonical_replay_failure_count")
-    fuzz_failures = sum(fuzz.get(name, 0) for name in fuzz_failure_fields)
+    fuzz_failures = fuzz.get("failed_case_count", 0)
     fuzz_passed = fuzz.get("passed", False)
     values = {
         "conformance_accuracy": partitions.get("conformance", {}).get("accuracy", 0.0),

@@ -361,6 +361,7 @@ def parse_temporal_query(request: object) -> dict:
     text = require_text(request, "temporal request", 4_096, allow_empty=False)
     axis = TemporalAxis.SYSTEM_TIME if SYSTEM_AXIS_RE.search(text) else TemporalAxis.VALID_TIME
     candidates: list[tuple[TemporalQueryOperator, re_Match[str]]] = []
+    recognized_matches: list[tuple[TemporalQueryOperator, re_Match[str]]] = []
     interpretations: set[tuple] = set()
     quantity_starts: set[int] = set()
     for operator, pattern in (
@@ -381,6 +382,7 @@ def parse_temporal_query(request: object) -> dict:
             if is_quantity(text, match):
                 quantity_starts.add(match.start())
                 continue
+            recognized_matches.append((operator, match))
             interpretation = (operator, match.groups())
             if interpretation in interpretations:
                 continue
@@ -389,7 +391,7 @@ def parse_temporal_query(request: object) -> dict:
     bare_year = BARE_YEAR_RE.fullmatch(text)
     if bare_year and not is_quantity(text, bare_year):
         candidates = [(TemporalQueryOperator.IN_YEAR, bare_year)]
-    extra_unresolved = collect_unresolved_clauses(text, candidates, quantity_starts) if not bare_year else []
+    extra_unresolved = collect_unresolved_clauses(text, recognized_matches, quantity_starts) if not bare_year else []
     if not candidates:
         if not extra_unresolved:
             result = temporal_query()

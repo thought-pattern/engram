@@ -422,8 +422,17 @@ def test_resolution_never_fails_after_accounting_at_the_output_boundary(max_outp
     # scan coarsely and check every size between two scanned sizes whose shapes differ.
     step = 16
     shapes = {response_bytes: check(response_bytes) for response_bytes in range(1, max_output_bytes + 1, step)}
+    control_shape = shapes.get(1, ("failed",))
+    assert control_shape != ("failed",)
+    assert control_shape[2] == 1
     scanned = sorted(shapes)
+    successful_transitions = 0
     for previous, current in zip(scanned, scanned[1:], strict=False):
-        if shapes.get(previous, ()) != shapes.get(current, ()):
+        previous_shape = shapes.get(previous, ())
+        current_shape = shapes.get(current, ())
+        if previous_shape != current_shape:
+            if previous_shape != ("failed",) and current_shape != ("failed",):
+                successful_transitions += 1
             for response_bytes in range(previous + 1, current):
                 check(response_bytes)
+    assert successful_transitions > 0

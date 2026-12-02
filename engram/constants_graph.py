@@ -101,6 +101,13 @@ VECTOR_INDEX_REACH_QUERY = (
     "WITH " + VECTOR_SIMILARITY + " AS similarity WHERE similarity >= $min_similarity "
     "RETURN count(*) AS reached"
 )
+# How many of the $window nearest index rows return a raw negative cosine distance
+# before clamping, and the lowest raw distance observed (0.0 when none are negative).
+VECTOR_INDEX_NEGATIVE_DISTANCE_QUERY = (
+    "CALL vector_search.search($index_name, $window, $query_embedding) YIELD node, distance "
+    "WHERE distance < 0.0 "
+    "RETURN count(*) AS negative_distances, coalesce(min(distance), 0.0) AS minimum_distance"
+)
 TRIPLE_QUERY_OBJECT = (
     "MATCH (proposition:Proposition)-[:HAS_ARGUMENT]->(sb:SemanticBinding)-[:BINDS_ENTITY]->(s:Entity), "
     "(proposition)-[:USES_PREDICATE]->(p:Predicate), "
@@ -118,7 +125,12 @@ TRIPLE_QUERY_OBJECT = (
     + GRAPH_SPO_MEANING_GUARD
     + "AND (assertion.valid_time_start IS NULL OR assertion.valid_time_start <= datetime($evaluation_time)) "
     "AND (assertion.valid_time_end IS NULL OR datetime($evaluation_time) < assertion.valid_time_end) "
-    "RETURN o.primary_label AS result LIMIT 1"
+    "WITH DISTINCT o.primary_label AS label "
+    "WHERE label IS NOT NULL "
+    "ORDER BY label "
+    "WITH collect(label)[..2] AS results "
+    "WHERE size(results) = 1 "
+    "RETURN results[0] AS result"
 )
 TRIPLE_QUERY_SUBJECT = (
     "MATCH (proposition:Proposition)-[:HAS_ARGUMENT]->(sb:SemanticBinding)-[:BINDS_ENTITY]->(s:Entity), "
@@ -137,7 +149,12 @@ TRIPLE_QUERY_SUBJECT = (
     + GRAPH_SPO_MEANING_GUARD
     + "AND (assertion.valid_time_start IS NULL OR assertion.valid_time_start <= datetime($evaluation_time)) "
     "AND (assertion.valid_time_end IS NULL OR datetime($evaluation_time) < assertion.valid_time_end) "
-    "RETURN s.primary_label AS result LIMIT 1"
+    "WITH DISTINCT s.primary_label AS label "
+    "WHERE label IS NOT NULL "
+    "ORDER BY label "
+    "WITH collect(label)[..2] AS results "
+    "WHERE size(results) = 1 "
+    "RETURN results[0] AS result"
 )
 # The TCP keepalive watchdog on every graph socket: after this much idle time the kernel probes the server at the
 # interval and fails the socket after the probe count goes unanswered.

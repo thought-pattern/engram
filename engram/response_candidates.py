@@ -153,6 +153,8 @@ def vector_supported_match_components_from_scores(
             continue
         similarities = []
         for reference in artifact.get("support_references", ()):
+            if reference.get("record_kind", "") != "proposition":
+                continue
             reference_id = reference.get("id", "")
             if reference_id not in support_scores:
                 continue

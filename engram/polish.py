@@ -14,9 +14,75 @@ from re import compile as re_compile
 from engram.constants_language import STANDALONE_I_FORMS
 from engram.substitutions import apply_substitutions, split_sentences
 
-CODE_SPAN_PATTERN = re_compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)")
+FENCE_OPEN_PATTERN = re_compile(r"[ \t]*(`{3,}|~{3,})([^\n]*)(?:\n|$)")
 PARAGRAPH_BREAK_PATTERN = re_compile(r"(\n[ \t]*\n+)")
 CODE_TOKEN_CHARACTERS = set("()[]{}=_/:0123456789@#$<>+*%|\\^~`")
+
+
+def split_code_segments(text: str) -> list[tuple[bool, str]]:
+    """Split text into ``(is_code, segment)`` pairs, honoring fenced block delimiter lengths."""
+    segments: list[tuple[bool, str]] = []
+    prose_start = 0
+    cursor = 0
+    length = len(text)
+    while cursor < length:
+        at_line_start = cursor == 0 or text[cursor - 1] == "\n"
+        if at_line_start:
+            fence_match = FENCE_OPEN_PATTERN.match(text, cursor)
+            if fence_match:
+                fence = fence_match.group(1)
+                info = fence_match.group(2)
+                fence_char = fence[0]
+                if fence_char == "~" or "`" not in info:
+                    if prose_start < cursor:
+                        segments.append((False, text[prose_start:cursor]))
+                    block_end = length
+                    scan = fence_match.end()
+                    close_pattern = re_compile(rf"[ \t]*{fence_char}{{{len(fence)},}}[ \t]*(?:\n|$)")
+                    while scan < length:
+                        line_end = text.find("\n", scan)
+                        next_scan = length if line_end < 0 else line_end + 1
+                        if close_pattern.fullmatch(text[scan:next_scan]):
+                            block_end = next_scan
+                            break
+                        scan = next_scan
+                    segments.append((True, text[cursor:block_end]))
+                    cursor = block_end
+                    prose_start = cursor
+                    continue
+        if text[cursor] == "`":
+            run_end = cursor
+            while run_end < length and text[run_end] == "`":
+                run_end += 1
+            tick_count = run_end - cursor
+            line_end = text.find("\n", run_end)
+            search_limit = length if line_end < 0 else line_end
+            search = run_end
+            close_end = -1
+            while search < search_limit:
+                tick_pos = text.find("`", search, search_limit)
+                if tick_pos < 0:
+                    break
+                close_run_end = tick_pos
+                while close_run_end < search_limit and text[close_run_end] == "`":
+                    close_run_end += 1
+                if close_run_end - tick_pos == tick_count:
+                    close_end = close_run_end
+                    break
+                search = close_run_end
+            if close_end > run_end:
+                if prose_start < cursor:
+                    segments.append((False, text[prose_start:cursor]))
+                segments.append((True, text[cursor:close_end]))
+                cursor = close_end
+                prose_start = cursor
+                continue
+            cursor = run_end
+            continue
+        cursor += 1
+    if prose_start < length:
+        segments.append((False, text[prose_start:length]))
+    return segments
 
 
 def should_capitalize_token(token: str) -> bool:
@@ -79,10 +145,10 @@ def polish_response(text: str) -> str:
     if not text or not text.strip():
         return text
 
-    segments = CODE_SPAN_PATTERN.split(text)
+    segments = split_code_segments(text)
     output: list[str] = []
-    for segment_index, segment in enumerate(segments):
-        if segment_index % 2 == 1:
+    for is_code, segment in segments:
+        if is_code:
             output.append(segment)
             continue
         paragraphs = PARAGRAPH_BREAK_PATTERN.split(segment)

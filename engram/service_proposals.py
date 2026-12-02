@@ -24,6 +24,7 @@ from engram.feedback import validate_feedback_observation
 from engram.feedback_values import canonical_utc
 from engram.fusion import policy_fingerprint
 from engram.identity import scope_key, scoped_retrieval_key_from_text
+from engram.mutations import mutation_receipt_to_dict
 from engram.service_feedback import feedback_mutation_request_id, feedback_target
 from engram.service_requests import (
     accounting_request_id,
@@ -301,6 +302,7 @@ def propose(
         finally:
             core.inflight_proposals.pop(request_id, "")
             core.resolution_condition.notify_all()
+            core.reconnect_graph_after_turn()
 
 
 def resolve(core, proposal_id: str, outcome: str, statement_id: str = "", reason: str = "") -> dict:
@@ -399,19 +401,23 @@ def record_recall(core, request_id: str, statement_ids: list) -> list:
             raise InvalidRequestError("statement_ids must be a list")
         for statement_id in statement_ids:
             require_any_text(statement_id, "statement_id", MAX_ARTIFACT_ID_BYTES, allow_empty=False)
-            core.engram.response_repository.get_artifact(statement_id)
-        for statement_id in statement_ids:
-            core.response_mutations.record_response_hit(
-                statement_id, accounting_request_id("recall-hit", f"{request_id}\0{statement_id}")
-            )
+            hit_request_id = accounting_request_id("recall-hit", f"{request_id}\0{statement_id}")
+            if not core.response_mutations.coordinator.mutation_receipts.get_receipt(hit_request_id):
+                core.engram.response_repository.get_artifact(statement_id)
         counted = []
         for statement_id in statement_ids:
-            statistics = core.engram.response_repository.get_artifact(statement_id).get("statistics", {})
+            mutation = core.response_mutations.record_response_hit(
+                statement_id, accounting_request_id("recall-hit", f"{request_id}\0{statement_id}")
+            )
+            receipt_value = mutation_receipt_to_dict(mutation.get("receipt", {}))
+            receipt_result = receipt_value.get("result", {})
+            if not isinstance(receipt_result, dict):
+                raise LifecycleError("response hit receipt result is malformed")
             counted.append(
                 {
                     "statement_id": statement_id,
-                    "hit_count": statistics.get("hit_count", 0),
-                    "last_hit": statistics.get("last_hit", "") if statistics.get("last_hit_available", False) else "",
+                    "hit_count": receipt_result.get("hit_count", 0),
+                    "last_hit": receipt_result.get("recorded_at", ""),
                 }
             )
     return counted

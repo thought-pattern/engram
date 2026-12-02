@@ -21,12 +21,17 @@ def estimate_working_bytes(value: object, seen=()) -> int:
         return result
     visited.add(identity)
     if isinstance(value, dict):
-        result = 64 + sum(
-            estimate_working_bytes(key, visited) + estimate_working_bytes(item, visited) for key, item in value.items()
+        result = (
+            64
+            + 24 * len(value)
+            + sum(estimate_working_bytes(key, visited) + estimate_working_bytes(item, visited) for key, item in value.items())
         )
         return result
-    if isinstance(value, (list, tuple, set)):
-        result = 64 + sum(estimate_working_bytes(item, visited) for item in value)
+    if isinstance(value, set):
+        result = 64 + 16 * len(value) + sum(estimate_working_bytes(item, visited) for item in value)
+        return result
+    if isinstance(value, (list, tuple)):
+        result = 64 + 8 * len(value) + sum(estimate_working_bytes(item, visited) for item in value)
         return result
     result = len(str(value).encode("utf-8")) + 64
     return result

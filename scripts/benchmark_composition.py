@@ -32,6 +32,18 @@ def positive_integer(value: object, name: str) -> int:
     return value
 
 
+def validate_expected_measurement(name: str, expected_value: object, observed_value: object) -> None:
+    """Require exact runtime types so Python's bool/int equality cannot mask malformed expectations."""
+    if type(expected_value) is not type(observed_value):
+        raise ValueError(f"composition corpus expected {name} has invalid type")
+    if isinstance(expected_value, list):
+        if name in {"complete_proposition_paths", "partial_proposition_paths"}:
+            if not all(isinstance(path, list) and all(type(item) is str for item in path) for path in expected_value):
+                raise ValueError(f"composition corpus expected {name} must be a list of string lists")
+        elif not all(type(item) is str for item in expected_value):
+            raise ValueError(f"composition corpus expected {name} must be a string list")
+
+
 def internal_percentile(values: list[float], fraction: float) -> float:
     ordered = sorted(values)
     result = ordered[min(len(ordered) - 1, max(0, int((len(ordered) - 1) * fraction)))]
@@ -39,6 +51,7 @@ def internal_percentile(values: list[float], fraction: float) -> float:
 
 
 def internal_relation(raw: list[object]):
+    """Build one validated relation projection from a seven-string corpus entry."""
     if len(raw) != 7 or not all(isinstance(value, str) for value in raw):
         raise ValueError("composition corpus Propositions must be seven-string lists")
     proposition_id, subject_id, predicate_id, object_id, label, object_type, cardinality = raw
@@ -83,6 +96,7 @@ def internal_relation(raw: list[object]):
 
 
 def internal_branches(case: dict[str, object]) -> list[list[list[str]]]:
+    """Validate and normalize the branch predicate declarations for one case."""
     # Field presence selects the declaration: an absent "branches" field selects
     # the one declared "predicates" branch, and a supplied "branches" value,
     # including null or an empty list, is validated as supplied.
@@ -108,6 +122,7 @@ def internal_branches(case: dict[str, object]) -> list[list[list[str]]]:
 
 
 def internal_plan(case: dict[str, object]):
+    """Build one bounded composition plan from a benchmark case declaration."""
     operator = GraphCompositionOperator(str(case.get("operator", "")))
     branches = internal_branches(case)
     candidate_limit = positive_integer(case.get("max_candidates", 4), "max_candidates")
@@ -145,6 +160,7 @@ def internal_plan(case: dict[str, object]):
 
 
 def run_case(case: dict[str, object], frame, evaluator: PropositionEligibilityEvaluator) -> dict[str, object]:
+    """Execute one composition benchmark case and compare observed against expected results."""
     started = time_perf_counter_ns()
     plan = internal_plan(case)
     raw_propositions = case.get("propositions", [])
@@ -231,6 +247,9 @@ def run_case(case: dict[str, object], frame, evaluator: PropositionEligibilityEv
     unknown_expected = sorted(name for name in expected if name != "reasons" and name not in observed)
     if unknown_expected:
         raise ValueError(f"composition corpus expected unknown measurement(s): {', '.join(unknown_expected)}")
+    for name, value in expected.items():
+        if name != "reasons":
+            validate_expected_measurement(name, value, observed.get(name, False))
     comparable = {name: observed.get(name, False) for name in expected if name != "reasons"}
     reasons_match = set(expected_reasons).issubset(observed.get("reasons", []))
     passed = comparable == {name: value for name, value in expected.items() if name != "reasons"} and reasons_match
@@ -257,6 +276,7 @@ def run_case(case: dict[str, object], frame, evaluator: PropositionEligibilityEv
 
 
 def run(corpus_path: Path) -> dict[str, object]:
+    """Run all development and held-out cases in the composition benchmark corpus."""
     corpus = json_loads(corpus_path.read_text(encoding="utf-8"))
     if not isinstance(corpus, dict) or "name" not in corpus:
         raise ValueError("composition corpus must be an object with a name")

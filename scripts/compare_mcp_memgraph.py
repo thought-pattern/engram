@@ -39,6 +39,7 @@ def tool_json(result) -> dict:
 
 
 def turn_summary(turn: dict, latency_ms: float) -> dict:
+    """Summarize one observed MCP turn with its digest and latency."""
     response = turn.get("response", "")
     if not isinstance(response, str):
         raise RuntimeError("MCP turn response must be a string")
@@ -142,6 +143,7 @@ def relation_probe(config_path: str) -> dict:
 
 
 async def internal_conversation(config_path: str) -> dict:
+    """Run one bounded MCP conversation arm and return its status and turns."""
     server = EngramMCPServer(service=MCPConversationService(static_pairs=[], require_catch_all=False))
     turns = []
     started_clock = time_perf_counter()
@@ -167,8 +169,11 @@ async def internal_conversation(config_path: str) -> dict:
             turns.append(turn_summary(turn, latency_ms))
         inspected = tool_json(await client.call_tool("engram_inspect", {}))
         stopped = tool_json(await client.call_tool("engram_stop", {}))
-    components = inspected.get("core_status", {}).get("components", {})
+    core_status = inspected.get("core_status", {})
+    components = core_status.get("components", {}) if isinstance(core_status, dict) else {}
     graph = components.get("graph", {}) if isinstance(components, dict) else {}
+    if not isinstance(graph, dict) or "enabled" not in graph or "ready" not in graph:
+        raise RuntimeError("MCP inspect result must report graph enabled and ready status")
     result = {
         "config_path_supplied": bool(config_path),
         "graph_enabled": graph.get("enabled", False),
@@ -181,8 +186,13 @@ async def internal_conversation(config_path: str) -> dict:
 
 
 async def compare(config_path: str) -> dict:
+    """Compare graph-disabled and graph-enabled MCP conversation arms."""
     disabled = await internal_conversation("")
+    if disabled.get("graph_enabled", False) is not False or disabled.get("graph_ready", False) is not False:
+        raise RuntimeError("baseline comparison arm must have the graph disabled and not ready")
     enabled = await internal_conversation(config_path)
+    if enabled.get("graph_enabled", False) is not True or enabled.get("graph_ready", False) is not True:
+        raise RuntimeError("graph comparison arm must have an enabled and ready graph")
     differences = []
     turn_pairs = zip(disabled.get("turns", []), enabled.get("turns", []), strict=True)
     for index, (disabled_turn, enabled_turn) in enumerate(turn_pairs):

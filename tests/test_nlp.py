@@ -132,23 +132,33 @@ def test_fact_learning_integration_learn_and_retrieve_with_article():
 
 
 def test_fact_learning_integration_no_overwrite_existing():
-    """Test that existing patterns are not overwritten."""
+    """Test that existing patterns are not overwritten and decline fact learning."""
 
-    engram = Engram()
+    engram = Engram(config=engram_config(learn_human_facts=True))
     # Add catch-all pattern
-    engram.store("default", pattern="*", tier=Tier.STATIC)
+    default_id = engram.store("default", pattern="*", tier=Tier.STATIC)
 
     # Store a pattern manually
-    engram.store("Custom response", pattern="CATS")
+    custom_id = engram.store("Custom response", pattern="CATS")
 
     # Try to learn a fact about cats
     engram.pattern_query("Cats are mammals")
+
+    # Original pattern survives and no learned statement or retrieval alias is admitted.
+    assert [stmt.get("id", "") for stmt in engram.statements] == [default_id, custom_id]
+    assert "WHAT ARE CATS" not in engram.pattern_statements
+    assert "WHAT IS MAMMALS" not in engram.pattern_statements
 
     # Should still return custom response
     result = engram.pattern_query("cats")
     assert result
     _, _, response = result
     assert response == "Custom response"
+
+    alias_result = engram.pattern_query("What are cats")
+    assert alias_result
+    _, _, alias_response = alias_result
+    assert alias_response.casefold() == "default"
 
 
 # The pre-copula span must look like a plain noun phrase.

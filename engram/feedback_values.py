@@ -42,7 +42,7 @@ def thaw_native_value(value: object) -> object:
     if isinstance(value, dict):
         result = {str(key): thaw_native_value(item) for key, item in value.items()}
         return result
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         result = [thaw_native_value(item) for item in value]
         return result
     return value

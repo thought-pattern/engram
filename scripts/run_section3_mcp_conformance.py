@@ -235,6 +235,7 @@ async def internal_run(
     config_path: str = "",
     memgraph_probe_every: int = 0,
 ) -> dict:
+    """Run one long-conversation MCP conformance session and return its verdict report."""
     service = ()
     if profile == "preference-continuity":
         service = MCPConversationService(static_pairs=load_conversation_pairs(str(PREFERENCE_CONTINUITY_SEED)))
@@ -272,11 +273,20 @@ async def internal_run(
             if profile == "context-recall"
             else PREFERENCE_CONTINUITY_MESSAGES if profile == "preference-continuity" else MCP_CONFORMANCE_MESSAGES
         )
+        profile_message_index = 0
+        exercised_profile_messages: Counter[str] = Counter()
+        graph_probe_turns = 0
         for index in range(turns):
             call_started = time_perf_counter_ns()
             expected_turn = index + 1
             graph_probe = bool(memgraph_probe_every and expected_turn % memgraph_probe_every == 0)
-            message = "What is Elias Thorne?" if graph_probe else messages[index % len(messages)]
+            if graph_probe:
+                message = "What is Elias Thorne?"
+                graph_probe_turns += 1
+            else:
+                message = messages[profile_message_index % len(messages)]
+                profile_message_index += 1
+                exercised_profile_messages[message] += 1
             result = tool_json(await client.call_tool("engram_send", {"text": message}))
             latency_ms = (time_perf_counter_ns() - call_started) / 1_000_000
             latencies_ms.append(latency_ms)
@@ -370,9 +380,19 @@ async def internal_run(
         # Requested graph probes need a ready graph, whatever the profile.
         and (not memgraph_probe_every or graph_status.get("ready", False) is True)
     )
+    required_profile_checks = set()
+    if profile == "context-recall":
+        required_profile_checks.add("sushi_recall_when_asked")
+    elif profile == "preference-continuity":
+        required_profile_checks.add("preference_continuity")
+    if memgraph_probe_every:
+        required_profile_checks.add("memgraph_source_when_asked")
+    missing_profile_messages = sorted(set(messages) - set(exercised_profile_messages))
+    missing_required_checks = sorted(name for name in required_profile_checks if additional_checks.get(name, 0) < 1)
+    profile_coverage_complete = not missing_profile_messages and not missing_required_checks
     run_result = {
         "gate": gate,
-        "passed": response_count == turns and not failed_turns and optional_components_ready,
+        "passed": response_count == turns and not failed_turns and optional_components_ready and profile_coverage_complete,
         "minimum_required_turns": MCP_CONFORMANCE_MINIMUM_TURNS,
         "requested_turns": turns,
         "completed_turns": len(evaluations),
@@ -416,6 +436,11 @@ async def internal_run(
             "checks_per_turn": len(MCP_TURN_EVALUATION_CHECKS),
             "additional_check_turns": dict(sorted(additional_checks.items())),
             "check_names": sorted({*MCP_TURN_EVALUATION_CHECKS, *additional_checks}),
+            "profile_turns": profile_message_index,
+            "graph_probe_turns": graph_probe_turns,
+            "profile_coverage_complete": profile_coverage_complete,
+            "missing_profile_messages": missing_profile_messages,
+            "missing_required_checks": missing_required_checks,
             "pass_runs_encoding": "ordered runs; bit 1 means every check passed and bit 0 means at least one failed",
             "pass_runs": run_length_encode_passes(evaluations),
             "passed_turns": response_count,
@@ -518,7 +543,7 @@ def main(argv: tuple[str, ...] = ()) -> int:
         "--memgraph-probe-every",
         type=int,
         default=0,
-        help="Replace every Nth profile message with a graph query and require a graph-sourced response",
+        help="Interleave a graph query on every Nth turn and require a graph-sourced response",
     )
     parser.add_argument("--stdout", action="store_true")
     args = parser.parse_args(argv)
