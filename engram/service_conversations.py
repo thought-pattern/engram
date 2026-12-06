@@ -173,14 +173,14 @@ def get_conversation(core, human_id: str) -> ConversationRuntime:
         return result
 
 
-def chat(core, human_id: str, text: str, conversation_token: str = "") -> dict:
+def chat(core, human_id: str, text: str, conversation_token: str = "", *, allowed_owner_id: str = "") -> dict:
     """Submit one chatbot turn to an active human conversation."""
     conversation_id = normalize_service_human_id(human_id)
     operation_id = f"chat:{uuid4().hex}"
     with core.resolution_slot(operation_id, conversation_id), core.lock:
         core.require_running()
         runtime = core.owned_conversation(conversation_id, conversation_token)
-        result = runtime.send(text)
+        result = runtime.send(text, allowed_owner_id=allowed_owner_id)
         return result
 
 

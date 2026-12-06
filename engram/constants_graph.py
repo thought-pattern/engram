@@ -30,6 +30,14 @@ GRAPH_FACT_VALID_AT_EVALUATION = (
     "AND (assertion.valid_time_end IS NULL "
     "OR datetime($evaluation_time) < assertion.valid_time_end) "
 )
+GRAPH_FACT_OWNERSHIP_GUARD = (
+    "AND CASE WHEN coalesce($allowed_owner_id, '') = '' "
+    "THEN coalesce(proposition.ownership_category, 'PUBLIC') <> 'WORKSPACE' "
+    "ELSE proposition.ownership_category = 'PUBLIC' "
+    "OR (proposition.ownership_category = 'WORKSPACE' "
+    "AND (proposition.owner_id = $allowed_owner_id "
+    "OR $allowed_owner_id IN coalesce(proposition.owner_ids, []))) END "
+)
 # The words a fact's predicate reads as: a generic predicate's fact carries the source's own
 # predicate wording as predicate_surface, and the generic Predicate's label ("generic relation")
 # says nothing of it; every other fact reads as its Predicate's label.
@@ -56,6 +64,7 @@ GRAPH_ENTITY_FACTS_QUERY = (
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
+    + GRAPH_FACT_OWNERSHIP_GUARD
     + GRAPH_FACT_RETURN
     + " LIMIT 5"
 )
@@ -70,6 +79,7 @@ GRAPH_KEYWORD_FACTS_QUERY = (
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
+    + GRAPH_FACT_OWNERSHIP_GUARD
     + GRAPH_FACT_RETURN
     + " LIMIT 3"
 )
@@ -91,6 +101,7 @@ VECTOR_SEARCH_PROPOSITIONS_QUERY = (
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
+    + GRAPH_FACT_OWNERSHIP_GUARD
     + GRAPH_FACT_RETURN
     + ", similarity ORDER BY similarity DESC, proposition.id LIMIT $limit"
 )
@@ -125,7 +136,8 @@ TRIPLE_QUERY_OBJECT = (
     + GRAPH_SPO_MEANING_GUARD
     + "AND (assertion.valid_time_start IS NULL OR assertion.valid_time_start <= datetime($evaluation_time)) "
     "AND (assertion.valid_time_end IS NULL OR datetime($evaluation_time) < assertion.valid_time_end) "
-    "WITH DISTINCT o.primary_label AS label "
+    + GRAPH_FACT_OWNERSHIP_GUARD
+    + "WITH DISTINCT o.primary_label AS label "
     "WHERE label IS NOT NULL "
     "ORDER BY label "
     "WITH collect(label)[..2] AS results "
@@ -149,7 +161,8 @@ TRIPLE_QUERY_SUBJECT = (
     + GRAPH_SPO_MEANING_GUARD
     + "AND (assertion.valid_time_start IS NULL OR assertion.valid_time_start <= datetime($evaluation_time)) "
     "AND (assertion.valid_time_end IS NULL OR datetime($evaluation_time) < assertion.valid_time_end) "
-    "WITH DISTINCT s.primary_label AS label "
+    + GRAPH_FACT_OWNERSHIP_GUARD
+    + "WITH DISTINCT s.primary_label AS label "
     "WHERE label IS NOT NULL "
     "ORDER BY label "
     "WITH collect(label)[..2] AS results "

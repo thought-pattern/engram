@@ -202,7 +202,14 @@ def encode_graph_query(engram, text: str) -> list[float]:
     return vector
 
 
-def graph_vector_propositions(engram, text: str, *, limit: int = 0, evaluation_time: str = "") -> list:
+def graph_vector_propositions(
+    engram,
+    text: str,
+    *,
+    limit: int = 0,
+    evaluation_time: str = "",
+    allowed_owner_id: str = "",
+) -> list:
     """Return active semantic Proposition hits for ``text``.
 
     The method fails soft because vector recall augments the deterministic
@@ -217,12 +224,14 @@ def graph_vector_propositions(engram, text: str, *, limit: int = 0, evaluation_t
     row_limit = max(1, min(MAX_GRAPH_VECTOR_LIMIT, limit)) if limit else graph_config.get("vector_limit", 0)
     try:
         embedding = engram.encode_graph_query(text)
+        owner_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
         rows = search(
             embedding,
             index_name=graph_config.get("vector_index_name", ""),
             limit=row_limit,
             min_similarity=float(graph_config.get("vector_min_similarity", 0.0)),
             evaluation_time=evaluation_time or format_utc_timestamp(engram.clock()),
+            **owner_kwargs,
         )
         if not isinstance(rows, list):
             raise RuntimeError("vector Proposition search returned an invalid collection")
@@ -664,7 +673,7 @@ def strict_relation_one_hop_projections(
     return result
 
 
-def graph_lookup(engram, text: str, *, evaluation_time: str = "") -> str:
+def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_owner_id: str = "") -> str:
     """Look up information in the knowledge graph based on input text.
 
     Extracts entities from the text and queries the graph for related
@@ -675,6 +684,9 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "") -> str:
         evaluation_time: Optional canonical UTC evaluation timestamp. The
             shared runtime supplies this so every interface evaluates
             temporal graph assertions against the same request clock.
+        allowed_owner_id: Optional owner identifier restricting recall to
+            public facts and workspace facts owned by that identifier; empty
+            excludes workspace-owned facts.
 
     Returns:
         Response string if graph has relevant info, otherwise an empty string.
@@ -698,7 +710,11 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "") -> str:
             for entity in entities:
                 records = engram.graph_query(
                     GRAPH_ENTITY_FACTS_QUERY,
-                    {"name": entity.get("text", ""), "evaluation_time": selected_evaluation_time},
+                    {
+                        "name": entity.get("text", ""),
+                        "evaluation_time": selected_evaluation_time,
+                        "allowed_owner_id": allowed_owner_id,
+                    },
                     raise_on_failure=True,
                 )
                 facts.extend(graph_records_to_facts(records))
@@ -710,7 +726,11 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "") -> str:
             for keyword in keywords:
                 records = engram.graph_query(
                     GRAPH_KEYWORD_FACTS_QUERY,
-                    {"keyword": keyword, "evaluation_time": selected_evaluation_time},
+                    {
+                        "keyword": keyword,
+                        "evaluation_time": selected_evaluation_time,
+                        "allowed_owner_id": allowed_owner_id,
+                    },
                     raise_on_failure=True,
                 )
                 facts.extend(graph_records_to_facts(records))
@@ -720,8 +740,9 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "") -> str:
         if facts:
             result = format_graph_facts(facts)
             return result
+        vector_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
         vector_facts = graph_records_to_facts(
-            engram.graph_vector_propositions(text, limit=5, evaluation_time=selected_evaluation_time)
+            engram.graph_vector_propositions(text, limit=5, evaluation_time=selected_evaluation_time, **vector_kwargs)
         )
         result = format_graph_facts(vector_facts) if vector_facts else ""
         return result
