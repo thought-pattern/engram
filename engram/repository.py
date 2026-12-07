@@ -289,8 +289,10 @@ class ArtifactRepository:
         self.internal_state = normalize_repository_state(artifacts)
         # Exact-key index over the live state: statement_id -> (artifact, key
         # signatures), and key signature -> statement IDs carrying it.
-        self.internal_indexed: dict[str, tuple[dict, tuple[tuple, ...]]] = {}
+        self.internal_indexed: dict[str, tuple[dict, tuple[tuple, ...], tuple[str, ...]]] = {}
         self.internal_key_owners: dict[tuple, set[str]] = {}
+        # Active support-reference inverted index: support_record_id -> ACTIVE statement IDs citing it.
+        self.internal_support_owners: dict[str, set[str]] = {}
         # DYNAMIC statement IDs, so admission need not scan STATIC artifacts.
         self.internal_dynamic_ids: set[str] = set()
         # Minimum artifact generation since the last non-statistics edit for each statement_id.
@@ -354,7 +356,7 @@ class ArtifactRepository:
         undo_entries: dict[str, tuple[int, int]] = {}
         for statement_id in stale:
             self.internal_dynamic_ids.discard(statement_id)
-            prior_artifact, signatures = self.internal_indexed.pop(statement_id)
+            prior_artifact, signatures, support_ids = self.internal_indexed.pop(statement_id)
             if record_undo_for > 0:
                 prior_gen = int(prior_artifact.get("generation", 1))
                 prior_content = self.internal_content_generations.get(statement_id, prior_gen)
@@ -370,6 +372,12 @@ class ArtifactRepository:
                     owners.discard(statement_id)
                     if not owners:
                         del self.internal_key_owners[signature]
+            for support_id in support_ids:
+                owners = self.internal_support_owners.get(support_id, set())
+                if owners:
+                    owners.discard(statement_id)
+                    if not owners:
+                        del self.internal_support_owners[support_id]
         if record_undo_for > 0 and undo_entries:
             self.internal_content_history.append((record_undo_for, undo_entries))
             if len(self.internal_content_history) > MAX_PLANNED_CANDIDATES:
@@ -389,11 +397,22 @@ class ArtifactRepository:
                 trusted_scoped_retrieval_key_signature(binding.get("key", {}))
                 for binding in retrieval_representation_bindings(artifact.get("retrieval", {}), artifact.get("scope", {}))
             )
-            self.internal_indexed[statement_id] = (artifact, signatures)
+            support_ids = (
+                tuple(
+                    dict.fromkeys(
+                        reference.get("id", "") for reference in artifact.get("support_references", ()) if reference.get("id", "")
+                    )
+                )
+                if artifact.get("lifecycle", LifecycleState.RETIRED) == LifecycleState.ACTIVE
+                else ()
+            )
+            self.internal_indexed[statement_id] = (artifact, signatures, support_ids)
             if artifact.get("tier", Tier.STATIC) == Tier.DYNAMIC:
                 self.internal_dynamic_ids.add(statement_id)
             for signature in signatures:
                 self.internal_key_owners.setdefault(signature, set()).add(statement_id)
+            for support_id in support_ids:
+                self.internal_support_owners.setdefault(support_id, set()).add(statement_id)
 
     def content_generation(self, statement_id: str) -> int:
         """Return the generation at which ``statement_id``'s non-statistics content was last set."""
@@ -401,6 +420,17 @@ class ArtifactRepository:
             artifact = self.internal_state.get("artifacts", {}).get(statement_id, {})
             fallback: int = artifact.get("generation", 0)
             result = self.internal_content_generations.get(statement_id, fallback)
+            return result
+
+    def active_ids_by_support(self, record_ids: set[str]) -> list[str]:
+        """Return sorted ACTIVE statement IDs whose support references any record in ``record_ids``."""
+        with self.internal_lock:
+            matched: set[str] = set()
+            for record_id in record_ids:
+                owners = self.internal_support_owners.get(record_id, set())
+                if owners:
+                    matched.update(owners)
+            result = sorted(matched)
             return result
 
     def key_owner_ids(self, keys: tuple) -> tuple[str, ...]:

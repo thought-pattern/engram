@@ -1,6 +1,7 @@
 """Idempotent mutation receipt contracts and bounded process-memory ledger."""
 
 from copy import deepcopy
+from heapq import heapify as heapq_heapify, heappop as heapq_heappop, heappush as heapq_heappush
 from math import isfinite as math_isfinite
 from threading import RLock as threading_RLock
 
@@ -560,6 +561,15 @@ class MutationReceiptLedger:
             tombstone.get("request_id", ""): tombstone
             for tombstone in sorted(validated_tombstones, key=lambda item: item.get("sequence", 0))
         }
+        self.internal_tombstone_heap = [
+            (tombstone.get("sequence", 0), request_id) for request_id, tombstone in self.internal_tombstones.items()
+        ]
+        heapq_heapify(self.internal_tombstone_heap)
+        self.internal_prepared_count = sum(
+            1
+            for item in self.internal_receipts.values()
+            if item.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.PREPARED
+        )
         # Advances on every change, so a clone taken earlier can tell it is stale.
         self.internal_revision = 0
 
@@ -585,6 +595,8 @@ class MutationReceiptLedger:
             result.internal_lock = threading_RLock()
             result.internal_receipts = dict(self.internal_receipts)
             result.internal_tombstones = dict(self.internal_tombstones)
+            result.internal_tombstone_heap = list(self.internal_tombstone_heap)
+            result.internal_prepared_count = self.internal_prepared_count
             result.internal_revision = self.internal_revision
             return result
 
@@ -599,6 +611,8 @@ class MutationReceiptLedger:
             self.internal_next_sequence = replacement.internal_next_sequence
             self.internal_receipts = replacement.internal_receipts
             self.internal_tombstones = replacement.internal_tombstones
+            self.internal_tombstone_heap = replacement.internal_tombstone_heap
+            self.internal_prepared_count = replacement.internal_prepared_count
             self.internal_revision = replacement.internal_revision
 
     def get_receipt(self, request_id: str) -> dict:
@@ -688,6 +702,7 @@ class MutationReceiptLedger:
                 if completion_state != ReceiptCompletionState.COMPLETED or sequence != existing.get("sequence", 0):
                     raise ConflictError(f"prepared mutation receipt can only advance to COMPLETED: {request_id}")
                 self.internal_receipts[request_id] = validated_receipt
+                self.internal_prepared_count -= 1
                 self.internal_revision += 1
                 self.prune()
                 # The retained receipt is completed replay authority; callers get an isolated copy.
@@ -700,13 +715,12 @@ class MutationReceiptLedger:
                 raise ConflictError(
                     f"receipt sequence conflict: expected {self.internal_next_sequence}, received {received_sequence}"
                 )
-            has_prunable = any(
-                item.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.COMPLETED
-                for item in self.internal_receipts.values()
-            )
+            has_prunable = len(self.internal_receipts) > self.internal_prepared_count
             if len(self.internal_receipts) >= self.max_receipts and not has_prunable:
                 raise ResourceExhaustedError("receipt ledger retention is full of unfinished mutations")
             self.internal_receipts[request_id] = validated_receipt
+            if validated_receipt.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.PREPARED:
+                self.internal_prepared_count += 1
             self.internal_next_sequence += 1
             self.internal_revision += 1
             self.prune()
@@ -715,26 +729,32 @@ class MutationReceiptLedger:
 
     def prune(self) -> None:
         while len(self.internal_receipts) > self.max_receipts:
-            completed = [
-                item
-                for item in self.internal_receipts.values()
-                if item.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.COMPLETED
-            ]
-            if not completed:
+            if len(self.internal_receipts) <= self.internal_prepared_count:
                 break
-            oldest = min(completed, key=lambda item: item.get("sequence", 0))
+            oldest = next(
+                (
+                    item
+                    for item in self.internal_receipts.values()
+                    if item.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.COMPLETED
+                ),
+                {},
+            )
+            if not oldest:
+                break
             oldest_request_id = oldest.get("request_id", "")
+            oldest_sequence = oldest.get("sequence", 0)
             del self.internal_receipts[oldest_request_id]
             tombstone = receipt_tombstone(
-                oldest.get("sequence", 0),
+                oldest_sequence,
                 oldest_request_id,
                 oldest.get("operation", MutationOperation.COMMIT_RESPONSE),
                 oldest.get("payload_signature", ""),
             )
             self.internal_tombstones[oldest_request_id] = tombstone
-        while len(self.internal_tombstones) > self.max_tombstones:
-            oldest = min(self.internal_tombstones.values(), key=lambda item: item.get("sequence", 0))
-            del self.internal_tombstones[oldest.get("request_id", "")]
+            heapq_heappush(self.internal_tombstone_heap, (oldest_sequence, oldest_request_id))
+        while len(self.internal_tombstones) > self.max_tombstones and self.internal_tombstone_heap:
+            _, oldest_id = heapq_heappop(self.internal_tombstone_heap)
+            self.internal_tombstones.pop(oldest_id, None)
 
     def snapshot(self) -> dict:
         with self.internal_lock:

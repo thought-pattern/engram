@@ -125,7 +125,7 @@ def respond(
     context_limit: object = DEFAULT_PIPELINE_CONTEXT_LIMIT,
     human_id: str = "",
     evaluation_time: str = "",
-    allowed_owner_id: str = "",
+    allowed_workspace_scope: str = "",
 ) -> dict:
     """Answer text through the conversational strategy: pattern, statement, then LLM.
 
@@ -196,7 +196,7 @@ def respond(
 
     graph_config = engram.config.get("graph", {})
     graph_enabled = isinstance(graph_config, dict) and bool(graph_config.get("enabled", False))
-    owner_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
+    scope_kwargs = {"allowed_workspace_scope": allowed_workspace_scope} if allowed_workspace_scope else {}
     pattern_result = engram.pattern_query(
         text,
         context_id=context_id,
@@ -204,7 +204,7 @@ def respond(
         include_graph=graph_enabled,
         include_fallback=False,
         evaluation_time=evaluation_time,
-        **owner_kwargs,
+        **scope_kwargs,
     )
     stmt = {}
     captured = []
@@ -275,7 +275,7 @@ def respond(
                     evaluation_time=evaluation_time,
                     speaker=speaker,
                     response_state=tier2_state,
-                    **owner_kwargs,
+                    **scope_kwargs,
                 )
                 tier2_unknown = tier2_state.get("unknown", False)
             else:
@@ -354,7 +354,7 @@ def chat(
     high_confidence: float = DEFAULT_PIPELINE_HIGH_CONFIDENCE,
     context_limit: int = DEFAULT_PIPELINE_CONTEXT_LIMIT,
     evaluation_time: str = "",
-    allowed_owner_id: str = "",
+    allowed_workspace_scope: str = "",
 ) -> dict:
     """Run the chatbot for one caller-owned human context."""
     normalized_human_id = sessions_mod.normalize_human_id(human_id)
@@ -367,6 +367,6 @@ def chat(
         context_limit=context_limit,
         human_id=normalized_human_id,
         evaluation_time=evaluation_time,
-        allowed_owner_id=allowed_owner_id,
+        allowed_workspace_scope=allowed_workspace_scope,
     )
     return result
