@@ -307,6 +307,11 @@ class ResolverExecutor:
                 elapsed = max(0, finished - started)
                 try:
                     current_raw = validate_resolver_result(raw)
+                    returned_resolver = current_raw.get("resolver", "")
+                    if returned_resolver != resolver_name:
+                        raise InvalidRequestError(
+                            f"resolver result attributed to {returned_resolver!r} does not match executed resolver {resolver_name!r}"
+                        )
                 except InvalidRequestError as err:
                     logger.warning("Resolver %s returned an invalid result", resolver_name, exc_info=err)
                     invalid_raw = resolver_result(
@@ -318,9 +323,13 @@ class ResolverExecutor:
                     )
                     result = bound_validated_resolver_result(invalid_raw, lease)
                 else:
+                    raw_consumption = current_raw.get("consumption", {})
                     updated_consumption = trusted_budget_consumption_with_changes(
-                        current_raw.get("consumption", {}),
-                        {"elapsed_ns": elapsed},
+                        raw_consumption,
+                        {
+                            "elapsed_ns": elapsed,
+                            "resolvers": max(1, raw_consumption.get("resolvers", 0)),
+                        },
                     )
                     raw = trusted_resolver_result_with_changes(
                         current_raw,

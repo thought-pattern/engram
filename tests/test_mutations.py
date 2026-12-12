@@ -237,9 +237,17 @@ def test_concurrent_same_sequence_record_has_one_identity_winner() -> None:
 
 
 def test_affected_generations_are_concrete_unique_and_ordered() -> None:
-    receipt = mutation_receipt(**COMPLETED_RECEIPT_FIELDS)
-    generation = receipt.get("affected_generations", ())[0]
-    assert artifact_generation_change_to_dict(generation) == {
+    first = artifact_generation_change("stmt-1", 0, 1)
+    second = artifact_generation_change("stmt-1", 2, 3)
+    third = artifact_generation_change("stmt-2", 1, 2)
+    receipt = mutation_receipt(**{**COMPLETED_RECEIPT_FIELDS, "affected_generations": (third, second, first)})
+    assert receipt.get("affected_generations", ()) == (first, second, third)
+    assert mutation_receipt_to_dict(receipt).get("affected_generations", []) == [
+        {"statement_id": "stmt-1", "before_generation": 0, "after_generation": 1},
+        {"statement_id": "stmt-1", "before_generation": 2, "after_generation": 3},
+        {"statement_id": "stmt-2", "before_generation": 1, "after_generation": 2},
+    ]
+    assert artifact_generation_change_to_dict(first) == {
         "statement_id": "stmt-1",
         "before_generation": 0,
         "after_generation": 1,
@@ -247,7 +255,7 @@ def test_affected_generations_are_concrete_unique_and_ordered() -> None:
     with pytest_raises(InvalidRequestError, match="exist before or after"):
         artifact_generation_change("stmt-1", 0, 0)
     with pytest_raises(InvalidRequestError, match="unique"):
-        mutation_receipt(**{**COMPLETED_RECEIPT_FIELDS, "affected_generations": (generation, generation)})
+        mutation_receipt(**{**COMPLETED_RECEIPT_FIELDS, "affected_generations": (first, first)})
 
 
 @pytest_mark.parametrize(

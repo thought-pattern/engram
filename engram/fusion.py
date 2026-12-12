@@ -5,6 +5,11 @@ from logging import getLogger as logging_getLogger
 from math import isfinite as math_isfinite
 
 from engram.artifacts import metadata_values_equal
+from engram.composition import (
+    composition_plan_from_dict,
+    execute_composition_plan,
+    phrase_composition_result,
+)
 from engram.constants import EARLIEST_UTC
 from engram.constants_artifacts import LifecycleState
 from engram.constants_fusion import (
@@ -61,6 +66,7 @@ from engram.graph_recall import (
     current_proposition_projection,
     current_proposition_projections,
     relation_one_hop_proposition_projections,
+    strict_current_proposition_projection,
     strict_relation_one_hop_projections,
     unpatched_memgraph_client,
 )
@@ -629,7 +635,9 @@ class EngramCandidateAuthority:
         result = candidate_eligibility(True, True, True)
         return result
 
-    def current_composition_phrase(self, provenance: dict, chains: tuple, frame: dict) -> dict:
+    def current_composition_phrase(
+        self, provenance: dict, chains: tuple, frame: dict, diagnostics: dict = EMPTY_FEATURE_VALUES
+    ) -> dict:
         """Revalidate every Proposition of a composition and rebuild its phrase.
 
         ``chains`` holds the provenance's Proposition IDs, identity chain, trust chain,
@@ -671,7 +679,12 @@ class EngramCandidateAuthority:
             if not chain_valid:
                 result = {}
                 return result
-            validated_chain.append((proposition_id, identity, float(trust)))
+            try:
+                trust_value = float(trust)
+            except OverflowError:
+                result = {}
+                return result
+            validated_chain.append((proposition_id, identity, trust_value))
         try:
             projections_by_id = self.current_projections_by_id(
                 tuple(prop_id for prop_id, _, _ in validated_chain), assertion_basis_window(frame)
@@ -730,7 +743,54 @@ class EngramCandidateAuthority:
             if not provenance.get("aggregate_value_available", False) or not isinstance(aggregate, str) or not aggregate:
                 result = {}
                 return result
-            response = f"{root_label} — {operator.value.lower()} {chain}: {aggregate}."
+            client = self.internal_engram.graph_client
+            if not client or not callable(getattr(client, "relation_one_hop_proposition_projections", ())):
+                result = {}
+                return result
+            try:
+                plan = composition_plan_from_dict(diagnostics.get("plan", {}) if isinstance(diagnostics, dict) else {})
+            except InvalidRequestError:
+                result = {}
+                return result
+            if (
+                plan.get("operator") != operator
+                or plan.get("root_entity_id", "") != provenance.get("root_entity_id", "")
+                or plan.get("root_label", "") != root_label
+            ):
+                result = {}
+                return result
+            include_historical = frame.get("temporal_query", {}).get("operator", TemporalQueryOperator.UNSPECIFIED) not in {
+                TemporalQueryOperator.UNSPECIFIED,
+                TemporalQueryOperator.CURRENT,
+                TemporalQueryOperator.NOW,
+            }
+            window = assertion_basis_window(frame)
+            try:
+                execution = execute_composition_plan(
+                    plan,
+                    lambda subject_id, predicate_id, limit: strict_relation_one_hop_projections(
+                        self.internal_engram,
+                        subject_id,
+                        predicate_id,
+                        row_limit=limit,
+                        include_historical=include_historical,
+                        basis_window=window,
+                    ),
+                    lambda projection: evaluator.evaluate(projection, frame, trusted_frame=True),
+                    lambda projection: evaluator.revalidate(
+                        projection,
+                        frame,
+                        lambda prop_id, basis: strict_current_proposition_projection(self.internal_engram, prop_id, basis),
+                        trusted_frame=True,
+                    ),
+                )
+            except (InvalidRequestError, RuntimeError, ValueError):
+                result = {}
+                return result
+            if not execution.get("direct_result", False) or not execution.get("aggregate_value_available", False):
+                result = {}
+                return result
+            response = phrase_composition_result(plan, execution)
         result = {"response": response, "object_type": object_type}
         return result
 
@@ -842,7 +902,7 @@ class EngramCandidateAuthority:
         ):
             result = candidate_eligibility(False, False, False, (FusionPolicyReason.SUPPORT_REFERENCE_STALE,))
             return result
-        rebuilt = self.current_composition_phrase(provenance, tuple_values, frame)
+        rebuilt = self.current_composition_phrase(provenance, tuple_values, frame, candidate.get("diagnostics", {}))
         if not rebuilt:
             result = candidate_eligibility(False, False, False, (FusionPolicyReason.AUTHORITATIVE_STATEMENT_MISSING,))
             return result
@@ -992,14 +1052,14 @@ class EngramCandidateAuthority:
             # Authority is optional metadata: absence leaves the feature unavailable.
             if "authority" in metadata:
                 authority = metadata.get("authority", 0.0)
-                if (
-                    isinstance(authority, (int, float))
-                    and not isinstance(authority, bool)
-                    and math_isfinite(float(authority))
-                    and 0.0 <= float(authority) <= 1.0
-                ):
-                    feature_values[FusionFeature.AUTHORITY] = float(authority)
-                    feature_available.append(FusionFeature.AUTHORITY)
+                if isinstance(authority, (int, float)) and not isinstance(authority, bool):
+                    if isinstance(authority, int):
+                        if 0 <= authority <= 1:
+                            feature_values[FusionFeature.AUTHORITY] = float(authority)
+                            feature_available.append(FusionFeature.AUTHORITY)
+                    elif math_isfinite(authority) and 0.0 <= authority <= 1.0:
+                        feature_values[FusionFeature.AUTHORITY] = authority
+                        feature_available.append(FusionFeature.AUTHORITY)
             support_complete = metadata.get("support_complete", True)
             answer_eligible = isinstance(support_complete, bool) and support_complete
             reasons: tuple[FusionPolicyReason, ...] = () if answer_eligible else (FusionPolicyReason.SUPPORT_INCOMPLETE,)
@@ -1351,7 +1411,7 @@ class CandidateFusionEngine:
             feature for feature in normalized.get("available", ()) if feature not in (FusionFeature.EXACT, FusionFeature.MARGIN)
         ]
         max_weight = max((weights.get(feature, 0.0) for feature in available_features), default=0.0)
-        scale = max_weight if max_weight > 1.0 else 1.0
+        scale = max_weight if max_weight > 0.0 else 1.0
         numerator = 0.0
         denominator = 0.0
         for feature in available_features:
@@ -1685,20 +1745,71 @@ class CandidateFusionEngine:
                                     checked.setdefault(prop_id, False)
         return checked
 
-    def prefetch_candidate_projections(self, ordered: tuple[dict, ...], frame: dict) -> None:
-        """Pre-load Proposition projections for deterministic graph candidates in one batch."""
+    def prefetch_candidate_projections(self, ordered: tuple[dict, ...], frame: dict, conflicting_candidate_ids: set[str]) -> None:
+        """Pre-load Proposition projections for graph candidates that pass pre-authority structural bounds."""
         authority = self.internal_authority
-        if isinstance(authority, EngramCandidateAuthority):
-            prefetch_ids: list[str] = []
-            for candidate in ordered:
-                cand_prov = candidate.get("provenance", {})
-                cand_producer = cand_prov.get("producer", "") if candidate.get("source", "") == CandidateSource.UTILITY else ""
-                if cand_producer == RELATION_ONE_HOP_PRODUCER and candidate.get("statement_id", ""):
-                    prefetch_ids.append(candidate.get("statement_id", ""))
-                elif cand_producer == GRAPH_COMPOSITION_PRODUCER and isinstance(cand_prov.get("proposition_ids", ()), tuple):
-                    prefetch_ids.extend(v for v in cand_prov.get("proposition_ids", ()) if isinstance(v, str) and v)
-            if prefetch_ids:
-                authority.current_projections_by_id(tuple(prefetch_ids), assertion_basis_window(frame))
+        if not isinstance(authority, EngramCandidateAuthority):
+            return
+        if frame.get("required_source_label", "") or frame.get("required_metadata", {}):
+            return
+        frame_scope = frame.get("scope", {})
+        max_labels = MAX_COMPOSITION_HOPS * MAX_COMPOSITION_BRANCHES
+        max_propositions = MAX_COMPOSITION_ROWS * MAX_COMPOSITION_BRANCHES
+        prefetch_ids: list[str] = []
+        for candidate in ordered:
+            if (
+                candidate.get("source", "") != CandidateSource.UTILITY
+                or candidate.get("candidate_id", "") in conflicting_candidate_ids
+                or candidate.get("scope", {}) != frame_scope
+                or candidate.get("lifecycle", LifecycleState.RETIRED) != LifecycleState.ACTIVE
+                or any(reference.get("scope", {}) != frame_scope for reference in candidate.get("evidence", ()))
+            ):
+                continue
+            cand_prov = candidate.get("provenance", {})
+            cand_producer = cand_prov.get("producer", "")
+            cand_evidence = candidate.get("evidence", ())
+            if cand_producer == RELATION_ONE_HOP_PRODUCER:
+                statement_id = candidate.get("statement_id", "")
+                if (
+                    statement_id
+                    and set(cand_prov) == RELATION_CANDIDATE_PROVENANCE_FIELDS
+                    and len(cand_evidence) == 1
+                    and cand_evidence[0].get("kind", "") == EvidenceKind.PROPOSITION
+                    and cand_evidence[0].get("evidence_id", "") == statement_id
+                ):
+                    prefetch_ids.append(statement_id)
+            elif cand_producer == GRAPH_COMPOSITION_PRODUCER and set(cand_prov) == COMPOSITION_CANDIDATE_PROVENANCE_FIELDS:
+                tuple_values = (
+                    cand_prov.get("proposition_ids", ()),
+                    cand_prov.get("identity_chain", ()),
+                    cand_prov.get("trust_chain", ()),
+                    cand_prov.get("predicate_labels", ()),
+                    cand_prov.get("terminal_labels", ()),
+                    cand_prov.get("terminal_types", ()),
+                )
+                if not all(isinstance(value, tuple) for value in tuple_values):
+                    continue
+                proposition_ids, identity_chain, trust_chain, predicate_labels = tuple_values[:4]
+                if (
+                    not 1 <= len(predicate_labels) <= max_labels
+                    or not 1 <= len(proposition_ids) <= max_propositions
+                    or not (len(identity_chain) == len(trust_chain) == len(proposition_ids))
+                    or len(cand_evidence) != len(proposition_ids)
+                    or tuple(reference.get("evidence_id", "") for reference in cand_evidence) != proposition_ids
+                ):
+                    continue
+                if all(
+                    isinstance(prop_id, str)
+                    and bool(prop_id)
+                    and isinstance(identity, tuple)
+                    and len(identity) == 3
+                    and not isinstance(trust, bool)
+                    and isinstance(trust, (int, float))
+                    for prop_id, identity, trust in zip(proposition_ids, identity_chain, trust_chain, strict=True)
+                ):
+                    prefetch_ids.extend(proposition_ids)
+        if prefetch_ids:
+            authority.current_projections_by_id(tuple(prefetch_ids), assertion_basis_window(frame))
 
     def decide(
         self,
@@ -1768,7 +1879,7 @@ class CandidateFusionEngine:
         authority = self.internal_authority
         cache_opened = authority.open_turn_cache() if isinstance(authority, EngramCandidateAuthority) else False
         try:
-            self.prefetch_candidate_projections(ordered, frame)
+            self.prefetch_candidate_projections(ordered, frame, conflicting_candidate_ids)
             for candidate in ordered:
                 control_check()
                 normalized = normalize_validated_candidate_features(candidate)

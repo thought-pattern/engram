@@ -32,10 +32,21 @@ def test_availability_is_read_fresh_on_every_check(monkeypatch) -> None:
     assert nltk_data.is_available("corpora/fresh") is True
 
 
-def test_data_directory_configure_path_creates_and_registers():
-    """configure_path creates the dir and puts it on nltk's path."""
+def test_data_directory_configure_path_creates_and_registers(tmp_path, monkeypatch):
+    """configure_path creates the dir and puts it first on nltk's path."""
+    (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
+    expected = tmp_path / "data" / "nltk_data"
+    assert not expected.exists()
+    original_local_data_dir = nltk_data.local_data_dir
+    isolated_path = ["/existing/nltk/path"]
+    monkeypatch.setattr(nltk_data, "local_data_dir", lambda: original_local_data_dir(tmp_path))
+    monkeypatch.setattr(nltk_runtime_data, "path", isolated_path)
+
     result = configure_path()
-    assert result in nltk_runtime_data.path
+
+    assert result == str(expected)
+    assert expected.is_dir()
+    assert isolated_path == [str(expected), "/existing/nltk/path"]
 
 
 def test_data_directory_configure_path_idempotent():

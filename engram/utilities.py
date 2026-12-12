@@ -5,7 +5,7 @@ plugins dynamically, execute Python expressions, or consult ambient time.
 """
 
 from datetime import date, datetime, timedelta
-from decimal import ROUND_HALF_EVEN, Decimal, DecimalException, localcontext
+from decimal import ROUND_HALF_EVEN, Context, Decimal, DecimalException, localcontext
 from hashlib import sha256 as hashlib_sha256
 from importlib.resources import files
 from logging import getLogger as logging_getLogger
@@ -296,9 +296,7 @@ def evaluate_arithmetic(text: str) -> tuple[str, str, int]:
     if not match:
         raise UtilityInputError("arithmetic_syntax")
     tokens = arithmetic_tokens(match.group(1))
-    with localcontext() as context:
-        context.prec = UTILITY_NUMERIC_PRECISION_DIGITS
-        context.rounding = ROUND_HALF_EVEN
+    with localcontext(Context(prec=UTILITY_NUMERIC_PRECISION_DIGITS, rounding=ROUND_HALF_EVEN)):
         try:
             value, index, operations = arithmetic_expression(tokens, 0, 0, 0)
         except DecimalException as err:
@@ -573,14 +571,15 @@ def evaluate_unit_conversion(text: str) -> tuple[str, str, int]:
     target = UTILITY_UNITS.get(target_name, ("", Decimal(0), Decimal(0), ""))
     if source[0] != target[0]:
         raise UtilityInputError("dimension_mismatch")
-    with localcontext() as context:
-        context.prec = UTILITY_UNIT_PRECISION_DIGITS
-        context.rounding = ROUND_HALF_EVEN
-        if source[3] == target[3]:
-            converted = checked_decimal(+value)
-        else:
-            base = (value - source[2]) * source[1]
-            converted = checked_decimal(base / target[1] + target[2])
+    with localcontext(Context(prec=UTILITY_UNIT_PRECISION_DIGITS, rounding=ROUND_HALF_EVEN)):
+        try:
+            if source[3] == target[3]:
+                converted = checked_decimal(+value)
+            else:
+                base = (value - source[2]) * source[1]
+                converted = checked_decimal(base / target[1] + target[2])
+        except DecimalException as err:
+            raise UtilityInputError("arithmetic_domain") from err
     response = f"{decimal_text(converted)} {target[3]}"
     canonical = f"convert {decimal_text(value)} {source[3]} to {target[3]}"
     return response, canonical, 1

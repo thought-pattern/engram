@@ -73,12 +73,13 @@ def test_candidate_is_off_live_state_until_atomic_publication() -> None:
 
 def test_publication_hook_observes_one_complete_process_state() -> None:
     repository = ArtifactRepository()
+    ledger = MutationReceiptLedger()
     observed = []
 
     def observe(state: dict) -> None:
-        observed.append((repository.snapshot(), state))
+        observed.append((repository.snapshot(), ledger.snapshot(), ledger.get_receipt("request-1"), state))
 
-    coordinator = AtomicMutationCoordinator(repository, MutationReceiptLedger(), publication_hook=observe)
+    coordinator = AtomicMutationCoordinator(repository, ledger, publication_hook=observe)
     repository_candidate = coordinator.repository.candidate_with_artifact(
         {
             **ACCEPTED_ARTIFACT_FIELDS,
@@ -104,7 +105,11 @@ def test_publication_hook_observes_one_complete_process_state() -> None:
     # Both observed values are populated process states, so an absent candidate field cannot match its default.
     assert len(observed) == 1
     assert observed[0][0] == candidate.get("after", {}).get("repository", {})
-    assert observed[0][1] == candidate.get("after", {})
+    supplied_receipts = candidate.get("after", {}).get("mutation_receipts", {})
+    expected_receipts = supplied_receipts.snapshot() if isinstance(supplied_receipts, MutationReceiptLedger) else supplied_receipts
+    assert observed[0][1] == expected_receipts
+    assert observed[0][2] == candidate.get("receipt", {})
+    assert observed[0][3] == candidate.get("after", {})
 
 
 def test_failed_projection_publication_rolls_back_repository_and_receipt(caplog) -> None:

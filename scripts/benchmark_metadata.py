@@ -7,7 +7,6 @@ from subprocess import run as subprocess_run
 from tracemalloc import (
     get_traced_memory as tracemalloc_get_traced_memory,
     is_tracing as tracemalloc_is_tracing,
-    reset_peak as tracemalloc_reset_peak,
     start as tracemalloc_start,
     stop as tracemalloc_stop,
 )
@@ -96,15 +95,17 @@ class TracedMemoryScope:
     def __init__(self) -> None:
         self.was_tracing = False
         self.baseline_current = 0
+        self.baseline_peak = 0
 
     def __enter__(self) -> "TracedMemoryScope":
         self.was_tracing = tracemalloc_is_tracing()
         if self.was_tracing:
-            current_before, _ = tracemalloc_get_traced_memory()
+            current_before, peak_before = tracemalloc_get_traced_memory()
             self.baseline_current = current_before
-            tracemalloc_reset_peak()
+            self.baseline_peak = peak_before
         else:
             self.baseline_current = 0
+            self.baseline_peak = 0
             tracemalloc_start()
         return self
 
@@ -112,7 +113,10 @@ class TracedMemoryScope:
         """Return (current_bytes, peak_bytes) attributable to this scope."""
         raw_current, raw_peak = tracemalloc_get_traced_memory()
         measured_current = max(0, raw_current - self.baseline_current)
-        measured_peak = max(0, raw_peak - self.baseline_current)
+        if self.was_tracing and raw_peak <= self.baseline_peak:
+            measured_peak = measured_current
+        else:
+            measured_peak = max(measured_current, raw_peak - self.baseline_current)
         result = (measured_current, measured_peak)
         return result
 

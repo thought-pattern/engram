@@ -118,9 +118,10 @@ def packaged_schema():
     return result
 
 
-def cypher_statements(text: str) -> list[str]:
-    """Parse complete, canonical semicolon-terminated Cypher statements."""
+def parse_schema_text(text: str) -> tuple[list[str], list[str]]:
+    """Parse canonical semicolon-terminated Cypher statements and active top-level line comments."""
     statements = []
+    line_comments = []
     current = []
     state = "normal"
     position = 0
@@ -157,9 +158,12 @@ def cypher_statements(text: str) -> list[str]:
         if text.startswith("//", position):
             if current and current[-1] != " ":
                 current.append(" ")
+            comment_start = position
             position += 2
             while position < len(text) and text[position] not in "\r\n":
                 position += 1
+            if comment_start == 0 or text[comment_start - 1] in "\r\n":
+                line_comments.append(text[comment_start:position])
             continue
         if text.startswith("/*", position):
             if current and current[-1] != " ":
@@ -193,6 +197,13 @@ def cypher_statements(text: str) -> list[str]:
         raise ValueError("schema contains no executable statements")
     if len(statements) != len(set(statements)):
         raise ValueError("schema contains a duplicated statement")
+    result = (statements, line_comments)
+    return result
+
+
+def cypher_statements(text: str) -> list[str]:
+    """Parse complete, canonical semicolon-terminated Cypher statements."""
+    statements, _ = parse_schema_text(text)
     return statements
 
 
@@ -246,7 +257,8 @@ def schema_catalog(text: str) -> dict:
         "constraints": [],
         "relationships": [],
     }
-    for statement in cypher_statements(text):
+    statements, line_comments = parse_schema_text(text)
+    for statement in statements:
         normalized = statement
         match = ORDINARY_INDEX_PATTERN.fullmatch(normalized)
         if match:
@@ -302,10 +314,14 @@ def schema_catalog(text: str) -> dict:
             )
             continue
         raise ValueError(f"schema contains an unrecognized statement: {normalized[:120]}")
-    catalog["relationships"] = [
-        {"origin": match.group("origin"), "relationship": match.group("relationship"), "target": match.group("target")}
-        for match in RELATIONSHIP_PATTERN.finditer(text)
-    ]
+    relationships = []
+    for comment in line_comments:
+        match = RELATIONSHIP_PATTERN.fullmatch(comment)
+        if match:
+            relationships.append(
+                {"origin": match.group("origin"), "relationship": match.group("relationship"), "target": match.group("target")}
+            )
+    catalog["relationships"] = relationships
     validate_catalog_uniqueness(catalog)
     return catalog
 

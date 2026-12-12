@@ -185,9 +185,18 @@ def read_message(connection: socket_socket) -> Structure:
         body += read_exact(connection, size)
 
 
+MAX_CHUNK_BYTES = 0xFFFF
+
+
 def send(connection: socket_socket, tag: int, *fields) -> None:
     body = pack(Structure(tag, *fields))
-    connection.sendall(struct_pack(">H", len(body)) + body + b"\x00\x00")
+    framed = bytearray()
+    for offset in range(0, len(body), MAX_CHUNK_BYTES):
+        chunk = body[offset : offset + MAX_CHUNK_BYTES]
+        framed.extend(struct_pack(">H", len(chunk)))
+        framed.extend(chunk)
+    framed.extend(b"\x00\x00")
+    connection.sendall(framed)
 
 
 class BoltStub:
@@ -196,6 +205,7 @@ class BoltStub:
     def __init__(self) -> None:
         self.mode = "answer"
         self.rows: list[dict] = [{"ready": 1}]
+        self.row_queue: list[list[dict]] = []
         self.failure_message = "stub failure"
         self.queries: list[tuple[str, dict]] = []
         self.connections: list[socket_socket] = []
@@ -249,10 +259,11 @@ class BoltStub:
                     failed = True
                     send(connection, FAILURE, {"code": "Neo.DatabaseError.General.UnknownError", "message": self.failure_message})
                     continue
-                keys = list(self.rows[0]) if self.rows else []
-                if any(list(row) != keys for row in self.rows):
+                active_rows = self.row_queue.pop(0) if self.row_queue else self.rows
+                keys = list(active_rows[0]) if active_rows else []
+                if any(list(row) != keys for row in active_rows):
                     raise ValueError("Bolt stub rows must share one ordered set of keys")
-                pending = [list(row.values()) for row in self.rows]
+                pending = [list(row.values()) for row in active_rows]
                 send(connection, SUCCESS, {"fields": keys, "t_first": 0})
             elif message.tag in (PULL, DISCARD):
                 if failed:

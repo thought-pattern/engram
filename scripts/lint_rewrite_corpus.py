@@ -23,6 +23,7 @@ def internal_cases(path: Path) -> list[dict[str, object]]:
 
 
 def lint(cases_path: Path) -> dict[str, object]:
+    """Lint the rewrite rule corpus and evaluate its frozen regression cases."""
     rules = load_default_rewrite_corpus()
     structural = list(lint_rewrite_corpus(rules))
     engine = RewriteEngine(rules)
@@ -80,7 +81,7 @@ def lint(cases_path: Path) -> dict[str, object]:
             "rule_corpus": "engram/data/rewrite-rules.json",
             "regression_corpus": cases_path.as_posix(),
             "rules": len(rules),
-            "regression_cases": len(internal_cases(cases_path)),
+            "regression_cases": len(regression_cases),
         },
         "checks": [
             "cycles",

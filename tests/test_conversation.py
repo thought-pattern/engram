@@ -1,5 +1,9 @@
 """Tests for the shared process-local conversation runtime."""
 
+import io
+import os
+from pathlib import Path
+
 from pytest import raises as pytest_raises
 
 from engram.constants_artifacts import Tier
@@ -53,13 +57,23 @@ def test_runtime_exposes_learned_fact_provenance_and_recall() -> None:
     assert snapshot.get("learned_unique_texts", []) == ["Sushi is good."]
 
 
-def test_runtime_returns_report_without_writing_files() -> None:
+def test_runtime_returns_report_without_writing_files(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     engram = Engram()
     engram.store("Hello!", pattern="HELLO", tier=Tier.STATIC)
     runtime = ConversationRuntime(engram, human_id="agent", initial_bot_text=".")
     runtime.send("hello")
 
+    def forbid_file_access(*args, **kwargs):
+        raise AssertionError(f"report generation must not access files: args={args!r}, kwargs={kwargs!r}")
+
+    monkeypatch.setattr("builtins.open", forbid_file_access)
+    monkeypatch.setattr(io, "open", forbid_file_access)
+    monkeypatch.setattr(os, "open", forbid_file_access)
+    monkeypatch.setattr(Path, "open", forbid_file_access)
+
     report = runtime.report()
 
     assert report.get("summary", {}).get("exchanges", 0) == 1
     assert report.get("human_id", "") == "agent"
+    assert list(tmp_path.rglob("*")) == []

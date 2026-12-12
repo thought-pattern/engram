@@ -608,6 +608,13 @@ def proposition_evidence_record(
             raise InvalidRequestError(
                 "composed Proposition evidence path must contain unique Propositions including proposition_id"
             )
+        matching_step = next(step for step in steps if step.get("proposition_id", "") == normalized_proposition_id)
+        if not isinstance(validated_references, dict) or (
+            matching_step.get("subject_entity_id", "") != validated_references.get("subject_entity_id", "")
+            or matching_step.get("predicate_id", "") != validated_references.get("predicate_id", "")
+            or matching_step.get("object_entity_id", "") != validated_references.get("object_entity_id", "")
+        ):
+            raise InvalidRequestError("composed Proposition evidence canonical_references must match its path step")
         entity_ids = [steps[0].get("subject_entity_id", "")]
         for index, step in enumerate(steps):
             entity_ids.append(step.get("object_entity_id", ""))

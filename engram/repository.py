@@ -295,6 +295,8 @@ class ArtifactRepository:
         self.internal_dynamic_ids: set[str] = set()
         # Minimum artifact generation since the last non-statistics edit for each statement_id.
         self.internal_content_generations: dict[str, int] = {}
+        # Bounded per-transition undo deltas: (prior_state_generation, {statement_id: (artifact_gen, content_gen)}).
+        self.internal_content_history: list[tuple[int, dict[str, tuple[int, int]]]] = []
         # Recent candidates this repository built: id -> (candidate, base state,
         # changed statement IDs). A candidate handed back unchanged needs only
         # its changed entries checked, not every stored artifact.
@@ -325,7 +327,14 @@ class ArtifactRepository:
             result = {"planned": True, "changed": changed}
             return result
 
-    def index_state(self, state: dict, changed=(), changed_known: bool = False) -> None:
+    def index_state(
+        self,
+        state: dict,
+        changed=(),
+        changed_known: bool = False,
+        *,
+        record_undo_for: int = 0,
+    ) -> None:
         """Bring the exact-key index in line with ``state``.
 
         Artifacts are compared by identity, so only added, replaced, and
@@ -342,9 +351,14 @@ class ArtifactRepository:
             if artifacts.get(statement_id, {}) is not indexed_artifact:
                 stale.append(statement_id)
         prior_artifacts: dict[str, dict] = {}
+        undo_entries: dict[str, tuple[int, int]] = {}
         for statement_id in stale:
             self.internal_dynamic_ids.discard(statement_id)
             prior_artifact, signatures = self.internal_indexed.pop(statement_id)
+            if record_undo_for > 0:
+                prior_gen = int(prior_artifact.get("generation", 1))
+                prior_content = self.internal_content_generations.get(statement_id, prior_gen)
+                undo_entries[statement_id] = (prior_gen, prior_content)
             if statement_id in artifacts:
                 prior_artifacts[statement_id] = prior_artifact
             else:
@@ -356,6 +370,10 @@ class ArtifactRepository:
                     owners.discard(statement_id)
                     if not owners:
                         del self.internal_key_owners[signature]
+        if record_undo_for > 0 and undo_entries:
+            self.internal_content_history.append((record_undo_for, undo_entries))
+            if len(self.internal_content_history) > MAX_PLANNED_CANDIDATES:
+                del self.internal_content_history[0]
         additions = {value: artifacts.get(value, {}) for value in changed if value in artifacts} if changed_known else artifacts
         for statement_id, artifact in additions.items():
             if statement_id in self.internal_indexed:
@@ -497,7 +515,12 @@ class ArtifactRepository:
             result = self.plan(candidate, tuple(artifact.get("statement_id", "") for artifact in validated_artifacts))
             return result
 
-    def plan_admission(self, artifact: dict, policy: dict) -> dict:
+    def plan_admission(
+        self,
+        artifact: dict,
+        policy: dict,
+        protected_ids: tuple[str, ...] = (),
+    ) -> dict:
         """Plan bounded tier admission without publishing any live mutation."""
 
         try:
@@ -506,6 +529,7 @@ class ArtifactRepository:
             raise InvalidRequestError("admission artifact must be a CachedResponseArtifact") from err
         validated_policy = validate_tier_admission_policy(policy)
         statement_id = artifact.get("statement_id", "")
+        protected_set = set(protected_ids)
         with self.internal_lock:
             live_artifacts = self.internal_state.get("artifacts", {})
             if statement_id in live_artifacts:
@@ -528,13 +552,25 @@ class ArtifactRepository:
 
             dynamic_ids = self.internal_dynamic_ids
             required_evictions = max(0, len(dynamic_ids) - validated_policy.get("dynamic_capacity", 0) + 1)
+            eligible_dynamic_ids = [dynamic_id for dynamic_id in dynamic_ids if dynamic_id not in protected_set]
+            if required_evictions > len(eligible_dynamic_ids):
+                plan = admission_plan(
+                    outcome=AdmissionOutcome.REJECTED_CAPACITY,
+                    candidate=self.internal_state,
+                    admitted_statement_id="",
+                    evicted_statement_ids=(),
+                    residency_changed=False,
+                    lifecycle_changed=False,
+                    candidate_trusted=True,
+                )
+                return plan
             # Eviction keys end with the statement ID, so they are unique and
             # nsmallest picks the same victims as sorting every dynamic artifact.
             victims = (
                 tuple(
                     heapq_nsmallest(
                         required_evictions,
-                        (live_artifacts.get(dynamic_id, {}) for dynamic_id in dynamic_ids),
+                        (live_artifacts.get(dynamic_id, {}) for dynamic_id in eligible_dynamic_ids),
                         key=eviction_order_key,
                     )
                 )
@@ -559,6 +595,86 @@ class ArtifactRepository:
             )
             self.plan(plan.get("candidate", {}), (statement_id, *plan.get("evicted_statement_ids", ())))
             return plan
+
+    def plan_batch_admission(
+        self,
+        artifacts: tuple[dict, ...],
+        policy: dict,
+        protected_ids: tuple[str, ...] = (),
+    ) -> dict:
+        """Plan bounded tier admission for an atomic batch without publishing any live mutation."""
+        if not isinstance(artifacts, tuple) or not artifacts:
+            raise InvalidRequestError("admission artifacts must be a non-empty tuple of CachedResponseArtifact values")
+        try:
+            validated_artifacts = tuple(validate_cached_response_artifact(artifact) for artifact in artifacts)
+        except InvalidRequestError as err:
+            raise InvalidRequestError("admission artifacts must be CachedResponseArtifact values") from err
+        statement_ids = tuple(artifact.get("statement_id", "") for artifact in validated_artifacts)
+        if len(set(statement_ids)) != len(statement_ids):
+            raise ConflictError("admission artifacts must have unique statement IDs")
+        validated_policy = validate_tier_admission_policy(policy)
+        protected_set = set(protected_ids)
+        with self.internal_lock:
+            live_artifacts = self.internal_state.get("artifacts", {})
+            for statement_id in statement_ids:
+                if statement_id in live_artifacts:
+                    raise ConflictError(f"artifact statement_id already exists: {statement_id}")
+            updated = dict(live_artifacts)
+            dynamic_incoming = sum(1 for artifact in validated_artifacts if artifact.get("tier", Tier.STATIC) == Tier.DYNAMIC)
+            if dynamic_incoming == 0:
+                for artifact in validated_artifacts:
+                    updated[artifact.get("statement_id", "")] = artifact
+                candidate = trusted_repository_state(self.internal_state.get("state_generation", 0) + 1, updated)
+                self.plan(candidate, statement_ids)
+                return {
+                    "outcome": AdmissionOutcome.ADMITTED,
+                    "candidate": candidate,
+                    "admitted_statement_ids": statement_ids,
+                    "evicted_statement_ids": (),
+                    "residency_changed": True,
+                    "lifecycle_changed": False,
+                }
+            capacity = validated_policy.get("dynamic_capacity", 0)
+            dynamic_ids = self.internal_dynamic_ids
+            required_evictions = max(0, len(dynamic_ids) - capacity + dynamic_incoming)
+            eligible_dynamic_ids = [dynamic_id for dynamic_id in dynamic_ids if dynamic_id not in protected_set]
+            if dynamic_incoming > capacity or required_evictions > len(eligible_dynamic_ids):
+                return {
+                    "outcome": AdmissionOutcome.REJECTED_CAPACITY,
+                    "candidate": self.internal_state,
+                    "admitted_statement_ids": (),
+                    "evicted_statement_ids": (),
+                    "residency_changed": False,
+                    "lifecycle_changed": False,
+                }
+            victims = (
+                tuple(
+                    heapq_nsmallest(
+                        required_evictions,
+                        (live_artifacts.get(dynamic_id, {}) for dynamic_id in eligible_dynamic_ids),
+                        key=eviction_order_key,
+                    )
+                )
+                if required_evictions
+                else ()
+            )
+            for victim in victims:
+                lifecycle_after_capacity_eviction(victim.get("lifecycle", LifecycleState.ACTIVE))
+                del updated[victim.get("statement_id", "")]
+            for artifact in validated_artifacts:
+                updated[artifact.get("statement_id", "")] = artifact
+            candidate = trusted_repository_state(self.internal_state.get("state_generation", 0) + 1, updated)
+            evicted_ids = tuple(victim.get("statement_id", "") for victim in victims)
+            self.plan(candidate, (*statement_ids, *evicted_ids))
+            outcome = AdmissionOutcome.ADMITTED_WITH_EVICTION if victims else AdmissionOutcome.ADMITTED
+            return {
+                "outcome": outcome,
+                "candidate": candidate,
+                "admitted_statement_ids": statement_ids,
+                "evicted_statement_ids": evicted_ids,
+                "residency_changed": True,
+                "lifecycle_changed": False,
+            }
 
     def candidate_without_artifact(
         self,
@@ -637,7 +753,7 @@ class ArtifactRepository:
             if candidate.get("state_generation", 0) != expected_state_generation + 1:
                 raise ConflictError("candidate repository state_generation must advance by exactly one")
             self.internal_state = candidate
-            self.index_state(candidate, changed, changed_known)
+            self.index_state(candidate, changed, changed_known, record_undo_for=current_generation)
 
     def restore_state(self, state: dict) -> dict:
         """Restore one previously validated in-process repository state."""
@@ -656,6 +772,14 @@ class ArtifactRepository:
         with self.internal_lock:
             self.internal_state = state
             self.index_state(state, changed, changed_known)
+            target_generation = state.get("state_generation", 0)
+            artifacts = state.get("artifacts", {})
+            while self.internal_content_history and self.internal_content_history[-1][0] >= target_generation:
+                _, undo_entries = self.internal_content_history.pop()
+                for statement_id, (saved_artifact_gen, saved_content_gen) in undo_entries.items():
+                    artifact = artifacts.get(statement_id, {})
+                    if artifact and artifact.get("generation", 0) == saved_artifact_gen:
+                        self.internal_content_generations[statement_id] = saved_content_gen
 
     def exact_lookup(
         self,

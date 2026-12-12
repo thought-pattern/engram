@@ -90,13 +90,14 @@ def decay_statistics(engram, factor: float = 0.5) -> int:
     if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0.0 <= factor < 1.0:
         raise ValueError("factor must be a number at least 0.0 and below 1.0")
 
+    numerator, denominator = float(factor).as_integer_ratio()
     changed = 0
     with engram.keyword_lock:
         for entry in engram.keywords.values():
             queries = entry.get("query_count", 0)
             hits = entry.get("hit_count", 0)
-            new_queries = int(queries * factor)
-            new_hits = int(hits * factor)
+            new_queries = (queries * numerator) // denominator
+            new_hits = (hits * numerator) // denominator
             if new_queries != queries or new_hits != hits:
                 entry["query_count"] = new_queries
                 entry["hit_count"] = new_hits
@@ -105,8 +106,8 @@ def decay_statistics(engram, factor: float = 0.5) -> int:
         for stmt in engram.statements:
             queries = stmt.get("query_count", 0)
             hits = stmt.get("hit_count", 0)
-            new_queries = int(queries * factor)
-            new_hits = int(hits * factor)
+            new_queries = (queries * numerator) // denominator
+            new_hits = (hits * numerator) // denominator
             if new_queries != queries or new_hits != hits:
                 stmt["query_count"] = new_queries
                 stmt["hit_count"] = new_hits

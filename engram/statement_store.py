@@ -428,4 +428,13 @@ def record_hit(engram, keywords: list[str], statement_id: str = "") -> None:
     if statement_id:
         with engram.statement_lock:
             if statement_id in engram.statement_by_id:
-                record_statement_hit(engram.statement_by_id.get(statement_id, {}), engram.clock())
+                stmt = engram.statement_by_id.get(statement_id, {})
+                is_dynamic = statement_id in engram.dynamic_statement_ids
+                sequence = engram.statement_sequence.get(statement_id, 0)
+                before_entry = lru_entry(stmt, sequence) if is_dynamic else ()
+                record_statement_hit(stmt, engram.clock())
+                if is_dynamic:
+                    after_entry = lru_entry(stmt, sequence)
+                    if after_entry < before_entry:
+                        heapq_heappush(engram.dynamic_lru, after_entry)
+                        compact_dynamic_lru(engram)

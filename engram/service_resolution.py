@@ -318,11 +318,13 @@ def resolve_request(
             prior_turn = session.get("query_frame_turn", 0)
             if isinstance(prior_turn, bool) or not isinstance(prior_turn, int) or not 0 <= prior_turn <= MAX_CONTEXTUAL_TURN:
                 raise LifecycleError("human contextual query-frame turn is malformed")
-            if prior_turn == MAX_CONTEXTUAL_TURN:
+            wrapped = prior_turn == MAX_CONTEXTUAL_TURN
+            if wrapped:
                 prior_turn = 0
-                session["previous_query_frame"] = {}
+                previous_query_frame: dict = {}
+            else:
+                previous_query_frame = session.get("previous_query_frame", {})
             current_turn = prior_turn + 1
-            previous_query_frame = session.get("previous_query_frame", {})
             if not isinstance(previous_query_frame, dict):
                 raise LifecycleError("human previous query frame is malformed")
             active_topic = session.get("active_topic", "")
@@ -354,7 +356,8 @@ def resolve_request(
             )
             with core.engram.session_lock:
                 current_session = sessions.get_session(core.engram, normalized_human_id, create_if_missing=True)
-                if current_session.get("query_frame_turn", 0) < current_turn:
+                stored_turn = current_session.get("query_frame_turn", 0)
+                if stored_turn < current_turn or (wrapped and stored_turn == MAX_CONTEXTUAL_TURN):
                     current_session["previous_query_frame"] = compact
                     current_session["query_frame_turn"] = current_turn
                 current_session["last_active"] = core.internal_clock()

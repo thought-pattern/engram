@@ -156,7 +156,9 @@ def test_arithmetic_set_version_and_unit_properties() -> None:
         right = randomizer.randint(-10_000, 10_000)
         first = registry.evaluate(f"calculate {left} + {right}")
         second = registry.evaluate(f"calculate {right} + {left}")
+        assert first.get("status", "") == second.get("status", "") == "resolved"
         assert "response" in first.keys() & second.keys()
+        assert first.get("response", "")
         assert first.get("response", "") == second.get("response", "")
 
         left_set = {f"i{randomizer.randint(0, 20)}" for _ in range(5)}
@@ -165,7 +167,9 @@ def test_arithmetic_set_version_and_unit_properties() -> None:
         right_text = ",".join(sorted(right_set))
         first_set = registry.evaluate(f"set union {{{left_text}}} and {{{right_text}}}")
         second_set = registry.evaluate(f"set union {{{right_text}}} and {{{left_text}}}")
+        assert first_set.get("status", "") == second_set.get("status", "") == "resolved"
         assert "response" in first_set.keys() & second_set.keys()
+        assert first_set.get("response", "")
         assert first_set.get("response", "") == second_set.get("response", "")
 
     forward = registry.evaluate("convert 123.5 km to mi").get("response", "").split()[0]

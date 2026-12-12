@@ -176,9 +176,11 @@ def test_expand_query_spec_example() -> None:
 
 def test_stemming_stem_text() -> None:
     """Test stemming entire text."""
-    result = stem_text("the cats are running quickly")
-    assert "cat" in result
-    assert "run" in result
+    tokens = stem_text("the cats are running quickly").split()
+    assert "cat" in tokens
+    assert "run" in tokens
+    assert "cats" not in tokens
+    assert "running" not in tokens
 
 
 # Tests for lemmatization functions.
@@ -292,8 +294,12 @@ def test_stem_short_tokens_short_tokens_not_stemmed() -> None:
 
 
 def test_stem_short_tokens_longer_tokens_still_stem() -> None:
-    assert "run" in stem_text("running quickly")
-    assert "cat" in stem_text("cats everywhere")
+    running_tokens = stem_text("running quickly").split()
+    cats_tokens = stem_text("cats everywhere").split()
+    assert "run" in running_tokens
+    assert "running" not in running_tokens
+    assert "cat" in cats_tokens
+    assert "cats" not in cats_tokens
 
 
 # The English-word gate must recognize inflections the words corpus lacks.

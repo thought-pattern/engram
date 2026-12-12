@@ -430,12 +430,16 @@ def test_authoritative_identity_valid_authoritative_identity_is_preserved_exactl
 
 
 def test_authoritative_identity_authoritative_contract_rejects_null_malformed_and_oversized_input() -> None:
-    identity = query_identity_to_dict(extract_standalone_identity("Who created Python?"))
-    retrieval = retrieval_representation_to_dict(retrieval_representation("Who created Python?"))
-
-    identity["relation"] = json_loads("null")
+    wire_identity = query_identity_to_dict(extract_standalone_identity("Who created Python?"))
+    wire_identity["relation"] = json_loads("null")
     with pytest_raises(IdentityValidationError, match="identity relation must be an object"):
-        validate_authoritative_identity(query_identity_from_dict(identity), retrieval_representation_from_dict(retrieval))
+        query_identity_from_dict(wire_identity)
+
+    native_identity = dict(extract_standalone_identity("Who created Python?"))
+    native_retrieval = retrieval_representation("Who created Python?")
+    native_identity["relation"] = json_loads("null")
+    with pytest_raises(IdentityValidationError, match="authoritative identity must be a QueryIdentity"):
+        validate_authoritative_identity(native_identity, native_retrieval)
 
     with pytest_raises(IdentityValidationError, match="exceeds"):
         query_identity(canonical_form="x" * (MAX_CANONICAL_FORM_BYTES + 1))

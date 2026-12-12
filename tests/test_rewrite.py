@@ -299,7 +299,9 @@ def test_held_out_engineering_corpus_has_expected_rewrites_and_identity_stabilit
     engine = RewriteEngine(load_default_rewrite_corpus())
     seen = set()
     assert "cases" in payload
-    for case in payload.get("cases", []):
+    cases = payload.get("cases", [])
+    assert isinstance(cases, list) and cases
+    for case in cases:
         case_id = case.get("case_id", "")
         assert case.keys() >= REWRITE_CASE_FIELDS, case_id
         result = engine.rewrite(
@@ -312,6 +314,7 @@ def test_held_out_engineering_corpus_has_expected_rewrites_and_identity_stabilit
         assert bool(result.get("chain", ())) is case.get("should_rewrite", False), case_id
         assert case_id not in seen
         seen.add(case_id)
+    assert len(seen) == len(cases)
 
 
 def test_linter_detects_each_required_structural_failure_class() -> None:

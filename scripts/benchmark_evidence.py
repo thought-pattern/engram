@@ -226,7 +226,17 @@ def measure_evidence(samples: int) -> dict:
             and all(not value.get("proposition_evidence", ()) for value in partial_result.get("resolver_results", []))
         ),
         "proposition_only_has_no_response_accounting": (
-            partial_finalization.get("candidate_statement_ids", ()) == () and not partial_finalization.get("success_applied", False)
+            isinstance(partial_finalization, dict)
+            and {
+                "candidate_statement_ids",
+                "accepted_statement_id",
+                "candidacy_applied",
+                "success_applied",
+            }.issubset(partial_finalization)
+            and partial_finalization.get("candidate_statement_ids", ("missing",)) == ()
+            and partial_finalization.get("accepted_statement_id", "missing") == ""
+            and partial_finalization.get("candidacy_applied", True) is False
+            and partial_finalization.get("success_applied", True) is False
         ),
         "complete_output_accounting_is_exact": (
             partial_result.get("budget", {}).get("output_bytes", 0) == encoded_size(resolution_result_to_dict(partial_result))

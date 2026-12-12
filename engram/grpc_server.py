@@ -76,10 +76,30 @@ outcome_names = {getattr(engram_pb2, name): outcome for name, outcome in GRPC_RE
 
 MIN_SIGNED_INT64 = -(1 << 63)
 MAX_SIGNED_INT64 = (1 << 63) - 1
+MAX_EXACT_STRUCT_INT = (1 << 53) - 1
+MIN_EXACT_STRUCT_INT = -MAX_EXACT_STRUCT_INT
+
+
+def require_exact_struct_integers(value: object) -> None:
+    """Reject integers that IEEE 754 double inside protobuf Struct cannot preserve exactly."""
+    if isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        if value < MIN_EXACT_STRUCT_INT or value > MAX_EXACT_STRUCT_INT:
+            raise InvalidRequestError("protobuf Struct cannot represent integer exactly outside signed 53-bit range")
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            require_exact_struct_integers(item)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            require_exact_struct_integers(item)
 
 
 def to_struct(value: dict) -> struct_pb2.Struct:
     """Convert a JSON-ready core result to its protobuf representation."""
+    require_exact_struct_integers(value)
     result = struct_pb2.Struct()
     json_format.ParseDict(value, result)
     return result
@@ -211,7 +231,10 @@ def restore_contract_integers(value: object) -> object:
     elif isinstance(value, list):
         result = [restore_contract_integers(item) for item in value]
     elif isinstance(value, float) and value.is_integer():
-        result = int(value)
+        restored = int(value)
+        if restored < MIN_EXACT_STRUCT_INT or restored > MAX_EXACT_STRUCT_INT:
+            raise InvalidRequestError("protobuf Struct number exceeds exact signed 53-bit integer range")
+        result = restored
     else:
         result = value
     return result
@@ -242,6 +265,7 @@ def budget_from_struct(value: struct_pb2.Struct) -> dict:
 def to_evidence_resolution(value: dict) -> engram_pb2.ResolutionResult:
     """Translate one validated core result to the explicit wire contract."""
     current = resolution_result_to_dict(value)
+    require_exact_struct_integers(current)
     package = current.get("evidence_package", {})
     if not isinstance(package, dict):
         raise InvalidRequestError("resolution evidence package must be an object")

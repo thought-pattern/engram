@@ -83,6 +83,7 @@ def rank(statement_ids: list[str], expected: str) -> int:
 
 
 def partition_metrics(rows: list[dict]) -> dict:
+    """Compute recall, MRR, false-answer rate, and incomplete counts for one partition."""
     positives = [row for row in rows if row.get("expected_statement_id", "")]
     incomplete_rows = [row for row in rows if not row.get("complete", True)]
     incomplete_reasons = Counter(str(row.get("reason", "")) for row in incomplete_rows)
@@ -377,19 +378,29 @@ def reranker_peak_traced_bytes(reranker, shortlists: list) -> int:
 def semantic_gate_report(holdout_semantic: dict, holdout_sparse: dict, semantic_peak_rss: int, thresholds: dict) -> dict:
     """Judge the semantic held-out metrics and peak resident memory against their thresholds."""
     semantic_recall = holdout_semantic.get("recall_at_1", 0.0)
+    semantic_incomplete = holdout_semantic.get("incomplete_count", 0)
+    sparse_incomplete = holdout_sparse.get("incomplete_count", 0)
+    semantic_complete = holdout_semantic.get("query_count", 0) > 0 and semantic_incomplete == 0
+    sparse_complete = holdout_sparse.get("query_count", 0) > 0 and sparse_incomplete == 0
     values = {
         "engineering_holdout_recall_at_1": semantic_recall,
         "engineering_holdout_recall_delta_vs_sparse": semantic_recall - holdout_sparse.get("recall_at_1", 0.0),
         "engineering_holdout_false_answer_rate": holdout_semantic.get("false_answer_rate", 0.0),
-        "incomplete_queries": holdout_semantic.get("incomplete_count", 0),
+        "incomplete_queries": semantic_incomplete,
+        "sparse_baseline_incomplete_queries": sparse_incomplete,
         "peak_memory_mib": semantic_peak_rss / 1_048_576,
     }
     checks = {
-        "all_queries_complete": holdout_semantic.get("incomplete_count", 0) == 0,
+        "all_queries_complete": semantic_complete,
+        "sparse_baseline_queries_complete": sparse_complete,
         "engineering_holdout_recall_at_1": values.get("engineering_holdout_recall_at_1", 0.0)
         >= thresholds.get("engineering_holdout_recall_at_1_min", 0.0),
-        "engineering_holdout_recall_delta_vs_sparse": values.get("engineering_holdout_recall_delta_vs_sparse", 0.0)
-        >= thresholds.get("engineering_holdout_recall_delta_vs_sparse_min", 0.0),
+        "engineering_holdout_recall_delta_vs_sparse": (
+            semantic_complete
+            and sparse_complete
+            and values.get("engineering_holdout_recall_delta_vs_sparse", 0.0)
+            >= thresholds.get("engineering_holdout_recall_delta_vs_sparse_min", 0.0)
+        ),
         "engineering_holdout_false_answer_rate": values.get("engineering_holdout_false_answer_rate", 0.0)
         <= thresholds.get("engineering_holdout_false_answer_rate_max", 0.0),
         "peak_memory_mib": values.get("peak_memory_mib", 0.0) <= thresholds.get("peak_memory_mib_max", 0.0),

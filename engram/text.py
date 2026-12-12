@@ -246,7 +246,7 @@ def extract_context_terms(text: str, max_terms: int = 8) -> list[str]:
     Raises:
         RuntimeError: required NLTK data is not available.
     """
-    if not text or not text.strip():
+    if max_terms <= 0 or not text or not text.strip():
         result = []
         return result
 
@@ -327,7 +327,8 @@ def lemmatize_word(word: str, pos: str = "n") -> str:
         Lemmatized word.
     """
     NLTK_RESOURCES.require()
-    lemmatized = WORDNET_LEMMATIZER.lemmatize(word.lower(), pos=pos)
+    with NLTK_RESOURCES.reader_lock:
+        lemmatized = WORDNET_LEMMATIZER.lemmatize(word.lower(), pos=pos)
     return lemmatized
 
 
@@ -373,12 +374,13 @@ def lemmatize_text(text: str) -> str:
     """
     NLTK_RESOURCES.require()
     out = []
-    for word in text.split():
-        lower = word.lower()
-        lemma = WORDNET_LEMMATIZER.lemmatize(lower, pos="v")
-        if lemma == lower:
-            lemma = WORDNET_LEMMATIZER.lemmatize(lower, pos="n")
-        out.append(lemma)
+    with NLTK_RESOURCES.reader_lock:
+        for word in text.split():
+            lower = word.lower()
+            lemma = WORDNET_LEMMATIZER.lemmatize(lower, pos="v")
+            if lemma == lower:
+                lemma = WORDNET_LEMMATIZER.lemmatize(lower, pos="n")
+            out.append(lemma)
     lemmatized = " ".join(out)
     return lemmatized
 

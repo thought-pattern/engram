@@ -222,28 +222,47 @@ def test_executor_propagates_cancellation_without_publishing_partial_results() -
     query_frame = QueryFrameBuilder(engine, lambda: START_NS, lambda: NOW).build(
         "What is Engram?", EMPTY_SCOPE_KEY, diagnostic_seed="test:What is Engram?:"
     )
+    should_cancel = [False]
+    entered_cancellable = [0]
 
     class CancellableResolver(FakeResolver):
         def resolve(self, frame, budget, cooperative_check=()) -> dict:
             del frame, budget
-            cooperative_check()
+            entered_cancellable[0] += 1
+            should_cancel[0] = True
+            if callable(cooperative_check):
+                cooperative_check()
             self.calls += 1
             result = self.internal_result
             return result
 
-    resolver = CancellableResolver("structured_graph", resolver_result("structured_graph", ResolverState.COMPLETED))
+    first = FakeResolver(
+        "first",
+        resolver_result(
+            "first",
+            ResolverState.COMPLETED,
+            candidates=(SPARSE_CANDIDATE,),
+            accounting=(accounting_observation("stmt-candidate"),),
+        ),
+    )
+    cancellable = CancellableResolver("structured_graph", resolver_result("structured_graph", ResolverState.COMPLETED))
+    trailing = FakeResolver("trailing", resolver_result("trailing", ResolverState.COMPLETED))
 
     def cancel() -> None:
-        raise ResolutionCancelledError("transport cancelled")
+        if should_cancel[0]:
+            raise ResolutionCancelledError("transport cancelled")
 
     with pytest_raises(ResolutionCancelledError, match="transport cancelled"):
         ResolverExecutor(lambda: START_NS).execute(
             query_frame,
-            ResolverRegistry((resolver,)).plan(query_frame),
+            ResolverRegistry((first, cancellable, trailing)).plan(query_frame),
             cancel,
         )
 
-    assert resolver.calls == 0
+    assert first.calls == 1
+    assert entered_cancellable[0] == 1
+    assert cancellable.calls == 0
+    assert trailing.calls == 0
 
 
 def test_resolver_lease_and_reservation_codecs_round_trip() -> None:

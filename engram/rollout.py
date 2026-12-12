@@ -324,6 +324,48 @@ def fit_rollout_output(updated: dict, limits: dict, *, diagnostic_exhausted: boo
         },
     )
     result = settle_rollout_budget(trimmed, limits, output_truncated=True, diagnostic_exhausted=diagnostic_exhausted)
+    if encoded_size(trusted_resolution_result_to_dict(result)) <= max_output_bytes:
+        return result
+    if result.get("frame_diagnostics", {}):
+        trimmed = resolution_result_with_changes(result, {"frame_diagnostics": {}})
+        result = settle_rollout_budget(trimmed, limits, output_truncated=True, diagnostic_exhausted=diagnostic_exhausted)
+        if encoded_size(trusted_resolution_result_to_dict(result)) <= max_output_bytes:
+            return result
+    current_reasons = list(result.get("reason_codes", ()))
+    mandatory_reasons = [
+        code
+        for code in current_reasons
+        if code.startswith("rollout_") or code in {"output_truncated", "no_usable_output_after_truncation"}
+    ]
+    optional_reasons = [code for code in current_reasons if code not in mandatory_reasons]
+    low = 0
+    high = len(optional_reasons)
+    best_result = result
+    while low <= high:
+        mid = (low + high) // 2
+        candidate_reasons = tuple(dict.fromkeys((*optional_reasons[:mid], *mandatory_reasons)))
+        candidate_trimmed = resolution_result_with_changes(result, {"reason_codes": candidate_reasons})
+        candidate_settled = settle_rollout_budget(
+            candidate_trimmed,
+            limits,
+            output_truncated=True,
+            diagnostic_exhausted=diagnostic_exhausted,
+        )
+        if encoded_size(trusted_resolution_result_to_dict(candidate_settled)) <= max_output_bytes:
+            best_result = candidate_settled
+            low = mid + 1
+        else:
+            high = mid - 1
+    if encoded_size(trusted_resolution_result_to_dict(best_result)) <= max_output_bytes:
+        return best_result
+    fallback_reasons = ("output_truncated",)
+    candidate_trimmed = resolution_result_with_changes(result, {"reason_codes": fallback_reasons})
+    result = settle_rollout_budget(
+        candidate_trimmed,
+        limits,
+        output_truncated=True,
+        diagnostic_exhausted=diagnostic_exhausted,
+    )
     return result
 
 

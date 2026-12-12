@@ -33,22 +33,39 @@ def start_conversation(
         # before an expired lease is released or a runtime is evicted to make room: a
         # rejected start removes nothing.
         require_conversation_start(initial_bot_text, random_seed, random_seed_present, core.internal_clock)
+        replacing_expired_anonymous = False
         if conversation_id == DEFAULT_HUMAN_ID and conversation_id in core.conversations:
             idle = time_monotonic() - core.conversation_activity.get(conversation_id, time_monotonic())
             if idle >= ANONYMOUS_CONVERSATION_LEASE_SECONDS:
-                core.release_conversation(core.conversations.get(conversation_id, ()))
-        if conversation_id in core.conversations:
+                replacing_expired_anonymous = True
+            else:
+                raise ConflictError(f"conversation already active for human_id: {conversation_id}")
+        elif conversation_id in core.conversations:
             raise ConflictError(f"conversation already active for human_id: {conversation_id}")
-        core.make_conversation_room()
-        # Anything raised from here on is an internal failure, logged at the transport.
-        runtime = ConversationRuntime(
-            core.engram,
-            human_id=conversation_id,
-            initial_bot_text=initial_bot_text,
-            random_seed=random_seed,
-            random_seed_present=random_seed_present,
-            clock=core.internal_clock,
-        )
+        stale, evict_victim = plan_conversation_room(core, replacing_existing=replacing_expired_anonymous)
+        # Stage replacement admission so the original remains usable if construction fails.
+        victim_session: dict = {}
+        with core.engram.session_lock:
+            if evict_victim is not None:
+                victim_session = core.engram.sessions.pop(evict_victim.session_id, {})
+            try:
+                runtime = ConversationRuntime(
+                    core.engram,
+                    human_id=conversation_id,
+                    initial_bot_text=initial_bot_text,
+                    random_seed=random_seed,
+                    random_seed_present=random_seed_present,
+                    clock=core.internal_clock,
+                )
+            except BaseException:
+                if victim_session:
+                    sessions.restore_session(core.engram, victim_session)
+                raise
+        for stale_runtime in stale:
+            core.release_conversation(stale_runtime)
+        if evict_victim is not None:
+            core.release_conversation(evict_victim)
+            sessions.delete_session(core.engram, evict_victim.session_id)
         core.conversations[conversation_id] = runtime
         core.conversation_activity[conversation_id] = time_monotonic()
         snapshot = runtime.inspect()
@@ -94,6 +111,37 @@ def release_conversation(core, runtime: object) -> None:
         core.engram.forget_human_facts(DEFAULT_HUMAN_ID)
 
 
+def plan_conversation_room(
+    core, *, replacing_existing: bool = False
+) -> tuple[list[ConversationRuntime], ConversationRuntime | None]:
+    """Select stale and overflow runtimes to release without mutating live conversations."""
+    with core.engram.session_lock:
+        stale = [
+            runtime
+            for human_id, runtime in core.conversations.items()
+            if runtime.session_id not in core.engram.sessions and human_id not in core.active_resolution_human_ids
+        ]
+    if replacing_existing:
+        return stale, None
+    stale_ids = {runtime.human_id for runtime in stale}
+    remaining_count = len(core.conversations) - len(stale)
+    selected: ConversationRuntime | None = None
+    if remaining_count >= core.engram.config.get("max_sessions", 1):
+        overflow = core.engram.config.get("session_overflow", SessionOverflow.REJECT)
+        idle = [
+            runtime
+            for human_id, runtime in core.conversations.items()
+            if human_id not in core.active_resolution_human_ids and human_id not in stale_ids
+        ]
+        if overflow == SessionOverflow.REJECT or not idle:
+            raise sessions.SessionLimitExceededError("maximum active conversations reached")
+        if overflow == SessionOverflow.EXPIRE_OLDEST:
+            selected = min(idle, key=lambda runtime: runtime.started_at)
+        else:
+            selected = min(idle, key=lambda runtime: core.conversation_activity.get(runtime.human_id, 0.0))
+    return stale, selected
+
+
 def make_conversation_room(core) -> None:
     """Bound the runtime registry by the session capacity before one more runtime starts.
 
@@ -104,23 +152,10 @@ def make_conversation_room(core) -> None:
     active one. A runtime with a turn in flight is never released, and explicit stop is
     unchanged. Call with the core lock held.
     """
-    with core.engram.session_lock:
-        stale = [
-            runtime
-            for human_id, runtime in core.conversations.items()
-            if runtime.session_id not in core.engram.sessions and human_id not in core.active_resolution_human_ids
-        ]
+    stale, selected = plan_conversation_room(core)
     for runtime in stale:
         core.release_conversation(runtime)
-    if len(core.conversations) >= core.engram.config.get("max_sessions", 1):
-        overflow = core.engram.config.get("session_overflow", SessionOverflow.REJECT)
-        idle = [runtime for human_id, runtime in core.conversations.items() if human_id not in core.active_resolution_human_ids]
-        if overflow == SessionOverflow.REJECT or not idle:
-            raise sessions.SessionLimitExceededError("maximum active conversations reached")
-        if overflow == SessionOverflow.EXPIRE_OLDEST:
-            selected = min(idle, key=lambda runtime: runtime.started_at)
-        else:
-            selected = min(idle, key=lambda runtime: core.conversation_activity.get(runtime.human_id, 0.0))
+    if selected is not None:
         core.release_conversation(selected)
         sessions.delete_session(core.engram, selected.session_id)
 
@@ -138,14 +173,14 @@ def get_conversation(core, human_id: str) -> ConversationRuntime:
         return result
 
 
-def chat(core, human_id: str, text: str, conversation_token: str = "") -> dict:
+def chat(core, human_id: str, text: str, conversation_token: str = "", *, allowed_owner_id: str = "") -> dict:
     """Submit one chatbot turn to an active human conversation."""
     conversation_id = normalize_service_human_id(human_id)
     operation_id = f"chat:{uuid4().hex}"
     with core.resolution_slot(operation_id, conversation_id), core.lock:
         core.require_running()
         runtime = core.owned_conversation(conversation_id, conversation_token)
-        result = runtime.send(text)
+        result = runtime.send(text, allowed_owner_id=allowed_owner_id)
         return result
 
 

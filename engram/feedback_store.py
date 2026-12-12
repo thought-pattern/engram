@@ -331,16 +331,20 @@ class FeedbackStore:
         ):
             self.internal_policy_suppressions.pop(suppression_key, {})
         if outcome == FeedbackOutcome.REJECTED_STALE:
-            exclusion = stale_exclusion(
+            exclusion_key = (
                 observation.get("statement_id", ""),
                 observation.get("generation", 0),
                 observation.get("generation_available", False),
-                observation.get("observed_at", ""),
             )
-            exclusion_key = (
-                exclusion.get("statement_id", ""),
-                exclusion.get("generation", 0),
-                exclusion.get("generation_available", False),
+            existing_exclusion = self.internal_stale_exclusions.get(exclusion_key, {})
+            selected_observed_at = observed_at
+            if existing_exclusion and utc_datetime(existing_exclusion.get("observed_at", "")) > utc_datetime(observed_at):
+                selected_observed_at = existing_exclusion.get("observed_at", "")
+            exclusion = stale_exclusion(
+                exclusion_key[0],
+                exclusion_key[1],
+                exclusion_key[2],
+                selected_observed_at,
             )
             self.internal_stale_exclusions[exclusion_key] = freeze_feedback_record(exclusion)
 

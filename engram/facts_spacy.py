@@ -103,27 +103,32 @@ def extract_from_sentence(sent) -> dict:
         tok.dep_ == "neg" or tok.lower_ == "no" for tok in subject_token.subtree
     )
     is_copula = root.pos_ == "AUX" or root.lemma_ == "be"
+    prep_text = ""
+    obj_token = first_child(root, OBJECT_DEPS)
+    if not isinstance(obj_token, Token):
+        prep_text, obj_token = prep_link(root)
+        if not isinstance(obj_token, Token):
+            result = {}
+            return result
+
+    object_negated = obj_token.lower_ in {"nothing", "none", "nobody", "nowhere"} or any(
+        child.dep_ == "neg"
+        or (child.dep_ == "det" and child.lower_ == "no")
+        or (child.dep_ == "preconj" and child.lower_ == "neither")
+        for child in obj_token.children
+    )
+    negated = negated or object_negated
 
     if is_copula:
-        obj_token = first_child(root, OBJECT_DEPS)
-        if isinstance(obj_token, Token):
-            predicate = f"{root.text} not" if negated else root.text
-        else:
-            prep_text, obj_token = prep_link(root)
-            if not isinstance(obj_token, Token):
-                result = {}
-                return result
+        if prep_text:
             predicate = f"not {prep_text}" if negated else prep_text
-    else:
-        obj_token = first_child(root, OBJECT_DEPS)
-        if isinstance(obj_token, Token):
-            predicate = f"not {root.lemma_}" if negated else root.lemma_
         else:
-            prep_text, obj_token = prep_link(root)
-            if not isinstance(obj_token, Token):
-                result = {}
-                return result
+            predicate = f"{root.text} not" if negated else root.text
+    else:
+        if prep_text:
             predicate = f"not {root.lemma_} {prep_text}" if negated else f"{root.lemma_} {prep_text}"
+        else:
+            predicate = f"not {root.lemma_}" if negated else root.lemma_
 
     obj = internal_phrase(obj_token)
     if not obj or obj.lower() in PRONOUNS:

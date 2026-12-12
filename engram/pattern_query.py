@@ -134,6 +134,7 @@ def pattern_query(
     include_graph: bool = True,
     include_fallback: bool = True,
     evaluation_time: str = "",
+    allowed_owner_id: str = "",
 ) -> tuple:
     """Query using AIML-style pattern matching.
 
@@ -257,6 +258,7 @@ def pattern_query(
         turn_dialogue_acts.append(sentence_act)
         turn_entities.extend(sentence_entities)
 
+        selected: dict = {}
         with engram.statement_lock:
             # ``sentence`` was already expanded before it was split. Expanding
             # it again would apply a custom substitution twice.
@@ -267,6 +269,12 @@ def pattern_query(
                 topic=engram.expand_for_match(topic),
                 include_spans=True,
             )
+            if scoped_match:
+                match_owner, result = scoped_match
+                _, _, _, _, matched_pattern, matched_topic, matched_that, _ = result
+                # Resolve the winning statement before learning publishes new facts,
+                # so a newly learned replacement cannot answer the sentence that taught it.
+                selected = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
 
         # Fact admission belongs to the observed human turn, not to the
         # availability of a scripted response. Match first so a newly
@@ -276,56 +284,55 @@ def pattern_query(
             engram.learn_fact(fact, introduced_by_human_id=speaker)
 
         sentence_candidate: dict = {}
-        if scoped_match:
-            match_owner, result = scoped_match
-            _, captured, thatstars, topicstars, matched_pattern, matched_topic, matched_that, star_spans = result
+        if scoped_match and selected:
+            _, result = scoped_match
+            _, captured, thatstars, topicstars, _, _, _, star_spans = result
             captured = restore_capture_case(captured, sentence, spans=star_spans)
 
-            # Find the statement carrying this (pattern, topic, that).
-            # Among duplicates the highest priority wins, ties going to
-            # the earliest stored.
             with engram.mutation_lock, engram.statement_lock:
-                selected = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
-                if selected:
-                    response_state = {"unknown": False}
-                    render_info = {"interpolated": False}
-                    final_response = engram.process_statement_template(
-                        selected,
-                        captured,
-                        sentence,
-                        session,
-                        thatstars=thatstars,
-                        topicstars=topicstars,
-                        that=that,
-                        topic=topic,
-                        evaluation_time=selected_evaluation_time,
-                        speaker=speaker,
-                        response_state=response_state,
-                        render_info=render_info,
-                    )
-                    authored_text = selected.get("text", "") if not selected.get("template", {}) else ""
-                    learned_capture = bool(selected.get("introduced_by_human_id", "")) and bool(selected.get("template", {}))
-                    interpolated = render_info.get("interpolated", False) or learned_capture
-                    if (
-                        engram.config.get("polish_responses", False)
-                        and interpolated
-                        and (not authored_text or final_response != authored_text)
-                    ):
-                        final_response = polish_response(final_response)
-                    sentence_candidate = {
-                        "statement": selected,
-                        "captured": captured,
-                        "response": final_response,
-                        "dialogue_act": sentence_act,
-                        "unknown": response_state.get("unknown", False),
-                    }
+                response_state = {"unknown": False}
+                render_info = {"interpolated": False}
+                final_response = engram.process_statement_template(
+                    selected,
+                    captured,
+                    sentence,
+                    session,
+                    thatstars=thatstars,
+                    topicstars=topicstars,
+                    that=that,
+                    topic=topic,
+                    evaluation_time=selected_evaluation_time,
+                    speaker=speaker,
+                    response_state=response_state,
+                    render_info=render_info,
+                    allowed_owner_id=allowed_owner_id,
+                )
+                authored_text = selected.get("text", "") if not selected.get("template", {}) else ""
+                learned_capture = bool(selected.get("introduced_by_human_id", "")) and bool(selected.get("template", {}))
+                interpolated = render_info.get("interpolated", False) or learned_capture
+                if (
+                    engram.config.get("polish_responses", False)
+                    and interpolated
+                    and (not authored_text or final_response != authored_text)
+                ):
+                    final_response = polish_response(final_response)
+                sentence_candidate = {
+                    "statement": selected,
+                    "captured": captured,
+                    "response": final_response,
+                    "dialogue_act": sentence_act,
+                    "unknown": response_state.get("unknown", False),
+                }
 
         graph_needed = (
             include_graph
             and (not sentence_candidate or sentence_candidate.get("unknown", False))
             and input_kind(sentence) in {KIND_COMMAND, KIND_QUESTION}
         )
-        sentence_graph = engram.graph_lookup(sentence, evaluation_time=selected_evaluation_time) if graph_needed else ""
+        graph_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
+        sentence_graph = (
+            engram.graph_lookup(sentence, evaluation_time=selected_evaluation_time, **graph_kwargs) if graph_needed else ""
+        )
         if sentence_graph:
             sentence_candidate = {
                 "statement": {},
@@ -353,8 +360,11 @@ def pattern_query(
 
     if not responses:
         selected_act = turn_dialogue_acts[-1] if turn_dialogue_acts else ""
+        graph_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
         graph_response = (
-            engram.graph_lookup(text, evaluation_time=selected_evaluation_time) if include_graph and len(sentences) > 1 else ""
+            engram.graph_lookup(text, evaluation_time=selected_evaluation_time, **graph_kwargs)
+            if include_graph and len(sentences) > 1
+            else ""
         )
         if graph_response:
             if session:
@@ -436,6 +446,7 @@ def process_statement_template(
     speaker: str,
     response_state: dict,
     render_info=(),
+    allowed_owner_id: str = "",
 ) -> str:
     """Process a statement's template with context.
 
@@ -470,6 +481,7 @@ def process_statement_template(
         vocabulary_count=len(engram.keywords),
         graph_fn=engram.graph_read_fn,
         evaluation_time=evaluation_time,
+        allowed_owner_id=allowed_owner_id,
     )
 
     context["response_state"] = response_state
@@ -523,6 +535,7 @@ def process_statement_template(
                         learn_fn=context.get("learn_fn", ()),
                         graph_fn=engram.graph_read_fn,
                         evaluation_time=context.get("evaluation_time", ""),
+                        allowed_owner_id=context.get("allowed_owner_id", ""),
                     )
                     template_to_process = redirect_stmt.get("template", {}) or redirect_stmt.get("text", "")
                     new_context["response_state"] = response_state

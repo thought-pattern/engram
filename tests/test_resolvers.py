@@ -101,27 +101,32 @@ def test_adapter_candidate_ids_are_stable_within_and_distinct_across_requests() 
 
 def test_exact_adapter_abstains_for_wrong_scope_and_ineligible_lifecycle() -> None:
     engine = Engram()
-    engine.response_repository = ArtifactRepository(
-        (validate_cached_response_artifact({**ACCEPTED_ARTIFACT, "lifecycle": LifecycleState.RETIRED}),)
-    )
-    retired_frame = QueryFrameBuilder(engine, lambda: START_NS, lambda: NOW).build(
+    own_scope_frame = QueryFrameBuilder(engine, lambda: START_NS, lambda: NOW).build(
         "What is Engram?", TENANT_A_SCOPE, diagnostic_seed="test:What is Engram?:tenant-a"
     )
-    retired_lease = validate_resolver_budget(
-        {name: retired_frame.get("budget", {}).get(name, 0) for name in RESOLVER_BUDGET_FIELDS}
+    own_scope_lease = validate_resolver_budget(
+        {name: own_scope_frame.get("budget", {}).get(name, 0) for name in RESOLVER_BUDGET_FIELDS}
     )
-
-    retired_result = ExactResolver(engine, lambda: START_NS).resolve(retired_frame, retired_lease)
     wrong_scope_frame = QueryFrameBuilder(engine, lambda: START_NS, lambda: NOW).build(
         "What is Engram?", TENANT_B_SCOPE, diagnostic_seed="test:What is Engram?:tenant-b"
     )
     wrong_scope_lease = validate_resolver_budget(
         {name: wrong_scope_frame.get("budget", {}).get(name, 0) for name in RESOLVER_BUDGET_FIELDS}
     )
+
+    engine.response_repository = ArtifactRepository(
+        (validate_cached_response_artifact({**ACCEPTED_ARTIFACT, "lifecycle": LifecycleState.RETIRED}),)
+    )
+    retired_result = ExactResolver(engine, lambda: START_NS).resolve(own_scope_frame, own_scope_lease)
+
+    engine.response_repository = ArtifactRepository((ACCEPTED_ARTIFACT,))
+    active_own_scope = ExactResolver(engine, lambda: START_NS).resolve(own_scope_frame, own_scope_lease)
     wrong_scope = ExactResolver(engine, lambda: START_NS).resolve(wrong_scope_frame, wrong_scope_lease)
 
     assert "candidates" in retired_result
     assert retired_result.get("candidates", ()) == ()
+    assert active_own_scope.get("reason_code", "") == "exact_found"
+    assert [candidate.get("statement_id", "") for candidate in active_own_scope.get("candidates", ())] == ["stmt-accepted"]
     assert "candidates" in wrong_scope
     assert wrong_scope.get("candidates", ()) == ()
 
@@ -418,6 +423,9 @@ def test_support_semantic_vertical_fixed_query_to_full_record(monkeypatch) -> No
 
     def execute(query: str, parameters=()):
         calls.append((query, parameters))
+        if "AS reached" in query:
+            reach_result = [{"reached": 1}]
+            return reach_result
         if "proposition.subject AS subject" in query:
             result = [{"proposition_id": "proposition-vertical", "similarity": 0.67}]
             return result

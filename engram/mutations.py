@@ -601,6 +601,14 @@ class MutationReceiptLedger:
             self.internal_tombstones = replacement.internal_tombstones
             self.internal_revision = replacement.internal_revision
 
+    def get_receipt(self, request_id: str) -> dict:
+        """Return an isolated copy of a retained receipt by request_id, or {} when not retained."""
+        normalized_id = require_text(request_id, "mutation request_id", MAX_REQUEST_ID_BYTES, allow_empty=False)
+        with self.internal_lock:
+            receipt = self.internal_receipts.get(normalized_id, {})
+            result = deepcopy(receipt) if receipt else {}
+            return result
+
     def lookup(self, request_id: str, operation: MutationOperation, payload_signature: str) -> dict:
         """Classify a request against the retained receipts and tombstones.
 
@@ -692,10 +700,7 @@ class MutationReceiptLedger:
                 raise ConflictError(
                     f"receipt sequence conflict: expected {self.internal_next_sequence}, received {received_sequence}"
                 )
-            incoming_completed = (
-                validated_receipt.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.COMPLETED
-            )
-            has_prunable = incoming_completed or any(
+            has_prunable = any(
                 item.get("completion_state", ReceiptCompletionState.PREPARED) == ReceiptCompletionState.COMPLETED
                 for item in self.internal_receipts.values()
             )

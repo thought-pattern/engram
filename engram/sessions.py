@@ -65,14 +65,10 @@ def start_session(engram, session_id: str = "", metadata=()) -> str:
     """
 
     with engram.session_lock:
-        # Check session limit
-        if len(engram.sessions) >= engram.config.get("max_sessions", 0):
-            if engram.config.get("session_overflow", SessionOverflow.REJECT) == SessionOverflow.REJECT:
-                raise SessionLimitExceededError("Maximum sessions reached")
-            elif engram.config.get("session_overflow", SessionOverflow.REJECT) == SessionOverflow.EXPIRE_OLDEST:
-                expire_oldest_session(engram)
-            else:  # LRU
-                expire_lru_session(engram)
+        max_sessions = engram.config.get("max_sessions", 0)
+        overflow = engram.config.get("session_overflow", SessionOverflow.REJECT)
+        if len(engram.sessions) >= max_sessions and overflow == SessionOverflow.REJECT:
+            raise SessionLimitExceededError("Maximum sessions reached")
 
         sess = session(
             session_id=session_id or f"sess_{engram.identifier_source()}",
@@ -81,6 +77,13 @@ def start_session(engram, session_id: str = "", metadata=()) -> str:
         )
         sess["predicates"] = dict(engram.default_predicates)
         identifier = sess.get("session_id", "")
+
+        if len(engram.sessions) >= max_sessions and identifier not in engram.sessions:
+            if overflow == SessionOverflow.EXPIRE_OLDEST:
+                expire_oldest_session(engram)
+            else:  # LRU
+                expire_lru_session(engram)
+
         engram.sessions[identifier] = sess
         result = identifier
         return result

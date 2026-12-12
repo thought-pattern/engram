@@ -5,7 +5,10 @@ from math import log as math_log
 
 from pytest import approx as pytest_approx
 
+from engram.config import engram_config
+from engram.constants_artifacts import Tier
 from engram.constants_language import SYNONYM_OVERLAP_WEIGHT
+from engram.core import Engram
 from engram.models import record_statement_hit, statement as model_statement
 from engram.scoring import (
     calculate_average_hit_rate,
@@ -146,11 +149,31 @@ def test_calculate_recency_hit_refreshes_recency() -> None:
 def test_calculate_recency_stable_under_store_changes() -> None:
     # Recency depends only on the statement's own timestamps, so it does
     # not shift when other statements are stored or evicted.
-    stmt = statement("stable")
-    first = calculate_recency(stmt, 3600.0, NOW + timedelta(seconds=1800))
-    statement("another")
-    second = calculate_recency(stmt, 3600.0, NOW + timedelta(seconds=1800))
-    assert first == second
+    current_time = [NOW]
+    engram = Engram(
+        config=engram_config(capacity=2, recency_half_life_seconds=3600.0),
+        clock=lambda: current_time[0],
+    )
+    victim_id = engram.store("Temporary alpha statement", tier=Tier.DYNAMIC)
+    current_time[0] = NOW + timedelta(seconds=60)
+    retained_id = engram.store("Retained quartz mineral", tier=Tier.DYNAMIC)
+
+    evaluation_time = NOW + timedelta(seconds=3660)
+    current_time[0] = evaluation_time
+    before = engram.query_candidates("quartz mineral")
+    before_recency = before.get("features", {}).get(retained_id, {}).get("recency", 0.0)
+    assert before_recency == pytest_approx(0.5)
+
+    # Admitting a third dynamic statement evicts the older victim while keeping retained_id.
+    added_id = engram.store("Freshly added obsidian entry", tier=Tier.DYNAMIC)
+    assert engram.eviction_count == 1
+    assert engram.get_statement(victim_id) == {}
+    assert engram.get_statement(retained_id)
+    assert engram.get_statement(added_id)
+
+    after = engram.query_candidates("quartz mineral")
+    after_recency = after.get("features", {}).get(retained_id, {}).get("recency", 0.0)
+    assert after_recency == before_recency
 
 
 # Tests for average hit rate calculation.

@@ -25,7 +25,11 @@ def internal_score(value: object, name: str) -> float:
 
 
 def internal_item(value: dict[str, object], cardinality: str) -> dict:
-    trust_available = bool(value.get("trust_available", True))
+    """Build one validated relation proposition projection from a corpus entry."""
+    raw_trust_available = value.get("trust_available", True)
+    if not isinstance(raw_trust_available, bool):
+        raise ValueError("trust_available must be a boolean")
+    trust_available = raw_trust_available
     valid_from = str(value.get("valid_from", "2020-01-01T00:00:00Z"))
     valid_to = str(value.get("valid_to", "2030-01-01T00:00:00Z"))
     system_from = str(value.get("system_from", "2020-01-01T00:00:00Z"))
@@ -77,6 +81,7 @@ def internal_percentile(values: list[float], fraction: float) -> float:
 
 
 def run(corpus_path: Path) -> dict:
+    """Execute the temporal conflict benchmark corpus and return its report."""
     corpus = json_loads(corpus_path.read_text(encoding="utf-8"))
     if not isinstance(corpus, dict) or not CORPUS_FIELDS.issubset(corpus):
         raise ValueError("temporal conflict corpus must be an object with a name and both splits")

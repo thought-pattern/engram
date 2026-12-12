@@ -66,7 +66,7 @@ from engram.service_feedback import (
 from engram.service_proposals import complete_proposal_resolution, current_proposal_candidate, propose, record_recall, resolve
 from engram.service_requests import no_cancellation_check
 from engram.service_resolution import internal_negative_key, resolve_request
-from engram.service_responses import learn_response, responses_by_support, retire_response, supersede_response
+from engram.service_responses import learn_response, learn_responses, responses_by_support, retire_response, supersede_response
 from engram.telemetry import record_graph_recall, record_regulator_outcome, record_resolution
 
 LOGGER = logging_getLogger("engram.service")
@@ -398,13 +398,13 @@ class EngramCore:
             "contextual_applied": not callable(contextual_callback),
         }
         self.resolution_requests[request_id] = record
-        if candidacy_observations:
-            self.ensure_resolution_candidacy(request_id, record)
-        self.ensure_resolution_context(record)
         while len(self.resolution_requests) > MAX_TRANSIENT_RECORDS:
             evicted_request_id = next(iter(self.resolution_requests))
             self.resolution_requests.pop(evicted_request_id)
             self.resolution_accounting.discard(evicted_request_id)
+        if candidacy_observations:
+            self.ensure_resolution_candidacy(request_id, record)
+        self.ensure_resolution_context(record)
         result_copy = validate_resolution_result(public_result)
         return result_copy
 
@@ -594,6 +594,7 @@ class EngramCore:
 
     # Accepted-response maintenance, in engram.service_responses.
     learn_response = learn_response
+    learn_responses = learn_responses
     supersede_response = supersede_response
     retire_response = retire_response
     responses_by_support = responses_by_support

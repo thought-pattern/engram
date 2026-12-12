@@ -156,6 +156,13 @@ def metadata_values_equal(left: object, right: object) -> bool:
     return result
 
 
+TERMINAL_AUDIT_OPERATIONS = {
+    MutationOperation.INVALIDATE_RESPONSE: LifecycleState.INVALIDATED,
+    MutationOperation.RETIRE_RESPONSE: LifecycleState.RETIRED,
+    MutationOperation.SUPERSEDE_RESPONSE: LifecycleState.SUPERSEDED,
+}
+
+
 def freeze_lifecycle_audit(value: object) -> dict:
     """Validate the reserved lifecycle audit a terminal transition writes into metadata."""
     if not isinstance(value, dict):
@@ -169,6 +176,8 @@ def freeze_lifecycle_audit(value: object) -> dict:
         reason = LifecycleMutationReason(value.get("reason", ""))
     except ValueError as err:
         raise InvalidRequestError("artifact lifecycle_audit operation or reason is unsupported") from err
+    if operation not in TERMINAL_AUDIT_OPERATIONS:
+        raise InvalidRequestError("artifact lifecycle_audit operation must be a terminal transition")
     if supersession != (operation == MutationOperation.SUPERSEDE_RESPONSE):
         raise InvalidRequestError("artifact lifecycle_audit replacement_statement_id must match a supersession")
     result = {
@@ -352,6 +361,13 @@ def validate_cached_response_artifact(value: object) -> dict:
     provenance = validate_artifact_provenance(data.get("provenance", {}))
     statistics = validate_artifact_statistics(data.get("statistics", {}))
     metadata = freeze_metadata(data.get("metadata", {}))
+    if LIFECYCLE_AUDIT_KEY in metadata:
+        audit = metadata.get(LIFECYCLE_AUDIT_KEY, {})
+        audit_operation = MutationOperation(audit.get("operation", ""))
+        if TERMINAL_AUDIT_OPERATIONS.get(audit_operation) != lifecycle:
+            raise InvalidRequestError("artifact lifecycle_audit operation must match artifact lifecycle")
+        if audit_operation == MutationOperation.SUPERSEDE_RESPONSE and audit.get("replacement_statement_id", "") != superseded_by:
+            raise InvalidRequestError("artifact lifecycle_audit replacement_statement_id must match superseded_by")
     result: dict = {
         "statement_id": statement_id,
         "generation": generation,

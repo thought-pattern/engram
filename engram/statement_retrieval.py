@@ -174,47 +174,50 @@ def query_candidates(
         estimate_working_bytes(keywords) + estimate_working_bytes(search_keywords) + estimate_working_bytes(synonyms_by_keyword)
     )
     require_working_memory(retained_bytes, max_working_memory_bytes)
-    with engram.keyword_lock:
+    synonym_expansion_count = sum(len(values) for values in synonyms_by_keyword.values())
+    scanned_statements = 0
+    scored: list[tuple[float, int, dict, dict[str, float]]] = []
+    scored_bytes = 64
+    with engram.statement_lock, engram.keyword_lock:
         for keyword in search_keywords:
             run_cooperative_check(cooperative_check)
             for statement_id in engram.keywords.get(keyword, {}).get("statement_ids", set()):
+                run_cooperative_check(cooperative_check)
                 if statement_id in candidate_ids:
+                    continue
+                scanned_statements += 1
+                statement_value = engram.statement_by_id.get(statement_id, {})
+                if not statement_value:
+                    continue
+                if not visible_to(statement_value, owner):
+                    continue
+                if statement_filter and not statement_filter(statement_value):
                     continue
                 candidate_ids.add(statement_id)
                 retained_bytes += estimate_working_bytes(statement_id)
                 require_working_memory(retained_bytes, max_working_memory_bytes)
-    synonym_expansion_count = sum(len(values) for values in synonyms_by_keyword.values())
-    if not candidate_ids:
-        result = {
-            "matches": [],
-            "keywords": keywords,
-            "resolved_query": text,
-            "features": {},
-            "diagnostics": {
-                "spelling_correction_applied": normalized != uncorrected,
-                "phrase_keywords_enabled": phrase_keywords_enabled,
-                "synonym_expansion_count": synonym_expansion_count,
-                "working_memory_bytes": retained_bytes,
-            },
-        }
-        return result
-
-    scored: list[tuple[float, int, dict, dict[str, float]]] = []
-    scored_bytes = 64
-    with engram.statement_lock, engram.keyword_lock:
+        if not candidate_ids:
+            result = {
+                "matches": [],
+                "keywords": keywords,
+                "resolved_query": text,
+                "features": {},
+                "diagnostics": {
+                    "spelling_correction_applied": normalized != uncorrected,
+                    "phrase_keywords_enabled": phrase_keywords_enabled,
+                    "synonym_expansion_count": synonym_expansion_count,
+                    "working_memory_bytes": retained_bytes,
+                    "discovery_scanned_count": scanned_statements,
+                },
+            }
+            return result
         total = len(engram.statements)
         for statement_id in candidate_ids:
             run_cooperative_check(cooperative_check)
-            if statement_id not in engram.statement_by_id:
-                continue
             # Store order breaks score ties, as the list position did. A stored
             # statement always has its sequence; store and eviction write both.
             index = engram.statement_sequence.get(statement_id, 0)
             statement_value = engram.statement_by_id.get(statement_id, {})
-            if not visible_to(statement_value, owner):
-                continue
-            if statement_filter and not statement_filter(statement_value):
-                continue
             components = score_statement_components(
                 statement=statement_value,
                 query_keywords=keywords,
@@ -253,6 +256,7 @@ def query_candidates(
             "phrase_keywords_enabled": phrase_keywords_enabled,
             "synonym_expansion_count": synonym_expansion_count,
             "working_memory_bytes": retained_bytes + scored_bytes,
+            "discovery_scanned_count": scanned_statements,
         },
     }
     return result

@@ -34,6 +34,17 @@ def require_cache_request(request: str) -> None:
         )
 
 
+def normalize_signature_value(value: object) -> object:
+    """Normalize nested lists and tuples into one shared sequence form for retry signatures."""
+    if isinstance(value, dict):
+        result = {str(key): normalize_signature_value(item) for key, item in value.items()}
+        return result
+    if isinstance(value, (list, tuple)):
+        result = [normalize_signature_value(item) for item in value]
+        return result
+    return value
+
+
 def service_request_signature(**values) -> str:
     """Return the canonical retry identity of one idempotent service request.
 
@@ -42,7 +53,7 @@ def service_request_signature(**values) -> str:
     order never matters and lists and tuples match, while Booleans, integers, floats and nulls stay distinct, which
     native equality would merge.
     """
-    result = canonical_signature(SERVICE_REQUEST_SIGNATURE_DOMAIN, values, allow_null=True)
+    result = canonical_signature(SERVICE_REQUEST_SIGNATURE_DOMAIN, normalize_signature_value(values), allow_null=True)
     return result
 
 

@@ -205,8 +205,21 @@ def candidate_output(text: str, rule: dict, subject: str) -> str:
         return ""
     replacement = rule.get("output_template", "").replace("{subject}", subject)
     rewritten = f"{text[:start]}{replacement}{text[end:]}"
-    rewritten = re_sub(r"\s+([?.!,;:])", r"\1", " ".join(rewritten.split()))
-    result = rewritten.strip(" ,;:")
+    pieces: list[str] = []
+    cursor = 0
+    for matched in QUOTED_SPAN_RE.finditer(rewritten):
+        q_start, q_end = matched.span()
+        if q_start > cursor:
+            segment = re_sub(r"\s+", " ", rewritten[cursor:q_start])
+            segment = re_sub(r"\s+([?.!,;:])", r"\1", segment)
+            pieces.append(segment)
+        pieces.append(rewritten[q_start:q_end])
+        cursor = q_end
+    if cursor < len(rewritten):
+        tail = re_sub(r"\s+", " ", rewritten[cursor:])
+        tail = re_sub(r"\s+([?.!,;:])", r"\1", tail)
+        pieces.append(tail)
+    result = "".join(pieces).strip(" \t\r\n,;:")
     return result
 
 

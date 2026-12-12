@@ -190,6 +190,15 @@ def unquoted_normalized_key(request: str) -> str:
     return result
 
 
+def outside_quotes_normalized_key(request: str) -> str:
+    """Normalize only the unquoted portions of request text for request-level qualifier scanning."""
+    raw = identity_raw_text(request, "retrieval text", MAX_RETRIEVAL_REPRESENTATION_BYTES, allow_empty=True)
+    translated = unicodedata_normalize("NFKC", raw).translate(IDENTITY_PUNCTUATION_TRANSLATION)
+    without_quotes = IDENTITY_QUOTED_LITERAL_RE.sub(" ", translated)
+    result = unquoted_retrieval_form(without_quotes)
+    return result
+
+
 def validate_canonical_id(value: object, name: str) -> str:
     canonical_id = identity_text(value, name, MAX_CANONICAL_ID_BYTES, allow_empty=True)
     if canonical_id and not IDENTITY_CANONICAL_ID_RE.fullmatch(canonical_id):
@@ -824,7 +833,7 @@ def extract_qualifiers(request: str, operator: QueryOperator) -> tuple[dict, ...
     """Extract explicit identity-bearing qualifiers without lexical filtering."""
     if not isinstance(operator, QueryOperator):
         raise IdentityValidationError("qualifier extraction operator must be a QueryOperator")
-    normalized = unquoted_normalized_key(request)
+    normalized = outside_quotes_normalized_key(request)
     tokens = normalized.split()
     qualifiers = []
 

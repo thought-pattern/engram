@@ -30,6 +30,14 @@ GRAPH_FACT_VALID_AT_EVALUATION = (
     "AND (assertion.valid_time_end IS NULL "
     "OR datetime($evaluation_time) < assertion.valid_time_end) "
 )
+GRAPH_FACT_OWNERSHIP_GUARD = (
+    "AND CASE WHEN coalesce($allowed_owner_id, '') = '' "
+    "THEN coalesce(proposition.ownership_category, 'PUBLIC') <> 'WORKSPACE' "
+    "ELSE proposition.ownership_category = 'PUBLIC' "
+    "OR (proposition.ownership_category = 'WORKSPACE' "
+    "AND (proposition.owner_id = $allowed_owner_id "
+    "OR $allowed_owner_id IN coalesce(proposition.owner_ids, []))) END "
+)
 # The words a fact's predicate reads as: a generic predicate's fact carries the source's own
 # predicate wording as predicate_surface, and the generic Predicate's label ("generic relation")
 # says nothing of it; every other fact reads as its Predicate's label.
@@ -56,6 +64,7 @@ GRAPH_ENTITY_FACTS_QUERY = (
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
+    + GRAPH_FACT_OWNERSHIP_GUARD
     + GRAPH_FACT_RETURN
     + " LIMIT 5"
 )
@@ -70,6 +79,7 @@ GRAPH_KEYWORD_FACTS_QUERY = (
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
+    + GRAPH_FACT_OWNERSHIP_GUARD
     + GRAPH_FACT_RETURN
     + " LIMIT 3"
 )
@@ -91,6 +101,7 @@ VECTOR_SEARCH_PROPOSITIONS_QUERY = (
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
+    + GRAPH_FACT_OWNERSHIP_GUARD
     + GRAPH_FACT_RETURN
     + ", similarity ORDER BY similarity DESC, proposition.id LIMIT $limit"
 )
@@ -100,6 +111,13 @@ VECTOR_INDEX_REACH_QUERY = (
     "CALL vector_search.search($index_name, $window, $query_embedding) YIELD node, distance "
     "WITH " + VECTOR_SIMILARITY + " AS similarity WHERE similarity >= $min_similarity "
     "RETURN count(*) AS reached"
+)
+# How many of the $window nearest index rows return a raw negative cosine distance
+# before clamping, and the lowest raw distance observed (0.0 when none are negative).
+VECTOR_INDEX_NEGATIVE_DISTANCE_QUERY = (
+    "CALL vector_search.search($index_name, $window, $query_embedding) YIELD node, distance "
+    "WHERE distance < 0.0 "
+    "RETURN count(*) AS negative_distances, coalesce(min(distance), 0.0) AS minimum_distance"
 )
 TRIPLE_QUERY_OBJECT = (
     "MATCH (proposition:Proposition)-[:HAS_ARGUMENT]->(sb:SemanticBinding)-[:BINDS_ENTITY]->(s:Entity), "
@@ -118,7 +136,13 @@ TRIPLE_QUERY_OBJECT = (
     + GRAPH_SPO_MEANING_GUARD
     + "AND (assertion.valid_time_start IS NULL OR assertion.valid_time_start <= datetime($evaluation_time)) "
     "AND (assertion.valid_time_end IS NULL OR datetime($evaluation_time) < assertion.valid_time_end) "
-    "RETURN o.primary_label AS result LIMIT 1"
+    + GRAPH_FACT_OWNERSHIP_GUARD
+    + "WITH DISTINCT o.primary_label AS label "
+    "WHERE label IS NOT NULL "
+    "ORDER BY label "
+    "WITH collect(label)[..2] AS results "
+    "WHERE size(results) = 1 "
+    "RETURN results[0] AS result"
 )
 TRIPLE_QUERY_SUBJECT = (
     "MATCH (proposition:Proposition)-[:HAS_ARGUMENT]->(sb:SemanticBinding)-[:BINDS_ENTITY]->(s:Entity), "
@@ -137,7 +161,13 @@ TRIPLE_QUERY_SUBJECT = (
     + GRAPH_SPO_MEANING_GUARD
     + "AND (assertion.valid_time_start IS NULL OR assertion.valid_time_start <= datetime($evaluation_time)) "
     "AND (assertion.valid_time_end IS NULL OR datetime($evaluation_time) < assertion.valid_time_end) "
-    "RETURN s.primary_label AS result LIMIT 1"
+    + GRAPH_FACT_OWNERSHIP_GUARD
+    + "WITH DISTINCT s.primary_label AS label "
+    "WHERE label IS NOT NULL "
+    "ORDER BY label "
+    "WITH collect(label)[..2] AS results "
+    "WHERE size(results) = 1 "
+    "RETURN results[0] AS result"
 )
 # The TCP keepalive watchdog on every graph socket: after this much idle time the kernel probes the server at the
 # interval and fails the socket after the probe count goes unanswered.
