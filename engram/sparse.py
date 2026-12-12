@@ -375,10 +375,14 @@ class SparseIndex:
         self.internal_entries: dict[str, dict] = {}
         # scope key -> {"documents": {id: document}, "postings": {term: {id: posting}}, "field_totals": {name: int}}
         self.internal_partitions: dict[tuple, dict] = {}
+        self.internal_synced_artifacts_ref: object = None
+        self.internal_synced_generation: int = -1
 
     def clear(self) -> None:
         self.internal_entries.clear()
         self.internal_partitions.clear()
+        self.internal_synced_artifacts_ref = None
+        self.internal_synced_generation = -1
 
     def add(self, statement_id: str, artifact: dict, content: tuple, include_response_text: bool) -> None:
         parts = sparse_document_parts(artifact, include_response_text)
@@ -430,8 +434,15 @@ class SparseIndex:
             if not documents:
                 del self.internal_partitions[scope_key]
 
-    def sync(self, artifacts: dict[str, dict], include_response_text: bool) -> None:
+    def sync(self, artifacts: dict[str, dict], include_response_text: bool, *, state_generation: int = -1) -> None:
         """Index exactly ``artifacts``; the caller holds ``internal_lock``."""
+        if (
+            include_response_text == self.internal_include_response_text
+            and state_generation >= 0
+            and state_generation == self.internal_synced_generation
+            and artifacts is self.internal_synced_artifacts_ref
+        ):
+            return
         if include_response_text != self.internal_include_response_text:
             self.clear()
             self.internal_include_response_text = include_response_text
@@ -449,6 +460,8 @@ class SparseIndex:
             if entry:
                 self.remove(statement_id)
             self.add(statement_id, artifact, content, include_response_text)
+        self.internal_synced_artifacts_ref = artifacts if state_generation >= 0 else None
+        self.internal_synced_generation = state_generation
 
     def query_state(self, scope: dict, terms: set[str]) -> dict:
         """Return a scorer state for ``terms`` that refers to the partition's live postings.
@@ -778,6 +791,7 @@ def search_sparse_working_set(
     max_prefix_expansions: int,
     max_working_memory_bytes: int,
     allowed_statement_ids: object = (),
+    allowed_predicate: object = (),
 ) -> dict:
     """Search one immutable state with complete-or-abstain resource bounds."""
     if not isinstance(text, str) or not text.strip():
@@ -808,6 +822,21 @@ def search_sparse_working_set(
     # Every posting names a document of the same state, so the document lookups
     # below always find one; an empty default could never match the scope.
     documents = state.get("documents", {})
+    use_allowed_set = isinstance(allowed_statement_ids, set)
+    use_allowed_predicate = callable(allowed_predicate)
+    allowed_cache: dict[str, bool] = {}
+
+    def statement_allowed(sid: str) -> bool:
+        if use_allowed_set:
+            return sid in allowed_statement_ids
+        if use_allowed_predicate:
+            cached = allowed_cache.get(sid)
+            if cached is None:
+                cached = bool(allowed_predicate(sid))
+                allowed_cache[sid] = cached
+            return cached
+        return True
+
     descriptors = dict(base_descriptors)
     posting_visits = 0
     exact_identifier_sets = []
@@ -829,9 +858,7 @@ def search_sparse_working_set(
                 return result
             posting = next(posting_iter)
             posting_visits += 1
-            if documents.get(posting[0], {}).get("scope", {}) != validated_scope or (
-                isinstance(allowed_statement_ids, set) and posting[0] not in allowed_statement_ids
-            ):
+            if documents.get(posting[0], {}).get("scope", {}) != validated_scope or not statement_allowed(posting[0]):
                 continue
             projected_items = exact_identifier_item_count + 1
             projected_memory = (
@@ -902,19 +929,13 @@ def search_sparse_working_set(
                 + exact_identifier_item_count * SPARSE_IDENTIFIER_WORKING_BYTES,
             }
             return result
-        candidate_pool = {
-            sid
-            for sid in populated_identifier_sets[0]
-            if not isinstance(allowed_statement_ids, set) or sid in allowed_statement_ids
-        }
+        candidate_pool = {sid for sid in populated_identifier_sets[0] if statement_allowed(sid)}
         for statement_ids in populated_identifier_sets[1:]:
             candidate_pool.intersection_update(statement_ids)
         if not candidate_pool:
             for statement_ids in populated_identifier_sets:
                 for statement_id in statement_ids:
-                    if statement_id in candidate_pool or (
-                        isinstance(allowed_statement_ids, set) and statement_id not in allowed_statement_ids
-                    ):
+                    if statement_id in candidate_pool or not statement_allowed(statement_id):
                         continue
                     projected_size = len(candidate_pool) + 1
                     projected_memory = (
@@ -963,7 +984,7 @@ def search_sparse_working_set(
                 statement_id = posting[0]
                 if (
                     documents.get(statement_id, {}).get("scope", {}) != validated_scope
-                    or (isinstance(allowed_statement_ids, set) and statement_id not in allowed_statement_ids)
+                    or not statement_allowed(statement_id)
                     or statement_id in candidate_pool
                 ):
                     continue
@@ -1028,9 +1049,7 @@ def search_sparse_working_set(
                 continue
             statement_id = posting[0]
             document = documents.get(statement_id, {})
-            if document.get("scope", {}) != validated_scope or (
-                isinstance(allowed_statement_ids, set) and statement_id not in allowed_statement_ids
-            ):
+            if document.get("scope", {}) != validated_scope or not statement_allowed(statement_id):
                 continue
             document_tokens = document.get("tokens", {})
             if statement_id not in scores:
@@ -1072,7 +1091,7 @@ def search_sparse_working_set(
 
 def search_sparse_index(
     index: SparseIndex,
-    artifacts: tuple[dict, ...],
+    artifacts: object,
     text: str,
     scope: dict,
     settings: dict,
@@ -1083,6 +1102,7 @@ def search_sparse_index(
     max_working_memory_bytes: int,
     trusted_artifacts: bool,
     artifact_filter: object = (),
+    source_state_generation: int = -1,
 ) -> dict:
     """Sync the index to ``artifacts`` and score the query's postings."""
     # Every term the scorer can look up: the query descriptors, and the
@@ -1104,16 +1124,20 @@ def search_sparse_index(
             "working_memory_bytes": min(state_memory, max_working_memory_bytes),
         }
         return result
-    current = {}
-    for artifact_value in artifacts:
-        artifact = artifact_value if trusted_artifacts else validate_cached_response_artifact(artifact_value)
-        statement_id = artifact.get("statement_id", "")
-        if statement_id in current:
-            raise InvalidRequestError(f"duplicate sparse statement_id: {statement_id}")
-        current[statement_id] = artifact
-    allowed_ids = {sid for sid, art in current.items() if artifact_filter(art)} if callable(artifact_filter) else ()
+    if trusted_artifacts and isinstance(artifacts, dict):
+        current = artifacts
+    else:
+        current = {}
+        values = artifacts.values() if isinstance(artifacts, dict) else artifacts
+        for artifact_value in values:
+            artifact = artifact_value if trusted_artifacts else validate_cached_response_artifact(artifact_value)
+            statement_id = artifact.get("statement_id", "")
+            if statement_id in current:
+                raise InvalidRequestError(f"duplicate sparse statement_id: {statement_id}")
+            current[statement_id] = artifact
+    predicate = (lambda sid: bool(artifact_filter(current.get(sid, {})))) if callable(artifact_filter) else ()
     with index.internal_lock:
-        index.sync(current, settings.get("include_response_text", False))
+        index.sync(current, settings.get("include_response_text", False), state_generation=source_state_generation)
         state = index.query_state(scope, terms)
         result = search_sparse_working_set(
             state,
@@ -1124,14 +1148,14 @@ def search_sparse_index(
             max_posting_visits=settings.get("max_posting_visits", 1),
             max_prefix_expansions=settings.get("max_prefix_expansions", 1),
             max_working_memory_bytes=remaining_memory,
-            allowed_statement_ids=allowed_ids,
+            allowed_predicate=predicate,
         )
     result["working_memory_bytes"] = state_memory + result.get("working_memory_bytes", 0)
     return result
 
 
 def search_sparse_artifacts(
-    artifacts: tuple[dict, ...],
+    artifacts: object,
     text: str,
     scope: dict,
     settings: dict[str, object],
@@ -1141,6 +1165,7 @@ def search_sparse_artifacts(
     trusted_artifacts: bool = False,
     index: object = (),
     artifact_filter: object = (),
+    source_state_generation: int = -1,
 ) -> dict:
     """Search the artifacts' sparse representations for one scope.
 
@@ -1206,10 +1231,12 @@ def search_sparse_artifacts(
             max_working_memory_bytes=max_working_memory_bytes,
             trusted_artifacts=trusted_artifacts,
             artifact_filter=artifact_filter,
+            source_state_generation=source_state_generation,
         )
         return result
+    artifact_tuple = tuple(artifacts.values()) if isinstance(artifacts, dict) else artifacts
     construction = index_sparse_artifacts(
-        artifacts,
+        artifact_tuple,
         scope=validated_scope,
         settings=validated_settings,
         max_working_memory_bytes=max_working_memory_bytes,

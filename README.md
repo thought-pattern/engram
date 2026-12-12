@@ -680,7 +680,7 @@ pip install -e ".[dev]"
 pytest
 
 # Run linter
-ruff check .
+ruff check --select E9,F63,F7,F82,F401,F811,F821,F822,F823 .
 
 # Format code
 black -l 132 -t py311 .

@@ -182,7 +182,8 @@ def planned_candidate_unchanged(candidate: dict, changed_ids: set, record: dict)
         and candidate.get("receipt", {}) == record.get("receipt", {})
         and receipts.revision == record.get("receipts_revision", 0)
         and receipts.next_sequence == record.get("receipts_next_sequence", 0)
-        and receipts.snapshot() == record.get("receipts_snapshot", {})
+        and receipts.internal_receipts == record.get("receipts_map", {})
+        and receipts.internal_tombstones == record.get("tombstones_map", {})
         and all(
             (
                 artifacts.get(identifier, {}) == changed_artifacts.get(identifier, {})
@@ -356,13 +357,14 @@ class AtomicMutationCoordinator:
             candidate_artifacts = isolated_after_repository.get("artifacts", {})
             planning_record = {
                 "artifact_ids": set(candidate_artifacts),
-                "unchanged_artifacts": deepcopy(before_artifacts),
+                "unchanged_artifacts": dict(before_artifacts),
                 "changed_artifacts": deepcopy({identifier: candidate_artifacts.get(identifier, {}) for identifier in changed_ids}),
                 "state_generation": candidate_generation,
                 "receipt": deepcopy(validated_receipt),
                 "receipts_revision": receipts.revision,
                 "receipts_next_sequence": receipts.next_sequence,
-                "receipts_snapshot": receipts.snapshot(),
+                "receipts_map": dict(receipts.internal_receipts),
+                "tombstones_map": dict(receipts.internal_tombstones),
             }
             while len(self.internal_planned) >= MAX_PLANNED_CANDIDATES:
                 del self.internal_planned[next(iter(self.internal_planned))]
@@ -398,7 +400,9 @@ class AtomicMutationCoordinator:
                     "state_generation": planned_repository.get("state_generation", 0),
                     "artifacts": {
                         identifier: (
-                            deepcopy(artifact) if identifier in changed else live_artifacts.get(identifier, deepcopy(artifact))
+                            deepcopy(artifact)
+                            if identifier in changed
+                            else (live_artifacts.get(identifier) if identifier in live_artifacts else deepcopy(artifact))
                         )
                         for identifier, artifact in planned_repository.get("artifacts", {}).items()
                     },
