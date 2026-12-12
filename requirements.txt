@@ -89,7 +89,7 @@ requests==2.34.2
 rich==15.0.0
 rpds-py==2026.9.1
 shellingham==1.5.4
-smart-open==9.0.4
+smart-open==10.0.3
 spacy-loggers==1.0.5
 tqdm==4.70.1
 truststore==0.10.5
