@@ -31,12 +31,10 @@ GRAPH_FACT_VALID_AT_EVALUATION = (
     "OR datetime($evaluation_time) < assertion.valid_time_end) "
 )
 GRAPH_FACT_OWNERSHIP_GUARD = (
-    "AND CASE WHEN coalesce($allowed_owner_id, '') = '' "
-    "THEN coalesce(proposition.ownership_category, 'PUBLIC') <> 'WORKSPACE' "
-    "ELSE proposition.ownership_category = 'PUBLIC' "
-    "OR (proposition.ownership_category = 'WORKSPACE' "
-    "AND (proposition.owner_id = $allowed_owner_id "
-    "OR $allowed_owner_id IN coalesce(proposition.owner_ids, []))) END "
+    "AND CASE WHEN coalesce($allowed_workspace_scope, '') = '' "
+    "THEN coalesce(proposition.workspace_scope, '') = '' "
+    "ELSE (coalesce(proposition.workspace_scope, '') = '' AND proposition.ownership_category = 'PUBLIC') "
+    "OR proposition.workspace_scope = $allowed_workspace_scope END "
 )
 # The words a fact's predicate reads as: a generic predicate's fact carries the source's own
 # predicate wording as predicate_surface, and the generic Predicate's label ("generic relation")

@@ -134,7 +134,7 @@ def pattern_query(
     include_graph: bool = True,
     include_fallback: bool = True,
     evaluation_time: str = "",
-    allowed_owner_id: str = "",
+    allowed_workspace_scope: str = "",
 ) -> tuple:
     """Query using AIML-style pattern matching.
 
@@ -305,7 +305,7 @@ def pattern_query(
                     speaker=speaker,
                     response_state=response_state,
                     render_info=render_info,
-                    allowed_owner_id=allowed_owner_id,
+                    allowed_workspace_scope=allowed_workspace_scope,
                 )
                 authored_text = selected.get("text", "") if not selected.get("template", {}) else ""
                 learned_capture = bool(selected.get("introduced_by_human_id", "")) and bool(selected.get("template", {}))
@@ -329,7 +329,7 @@ def pattern_query(
             and (not sentence_candidate or sentence_candidate.get("unknown", False))
             and input_kind(sentence) in {KIND_COMMAND, KIND_QUESTION}
         )
-        graph_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
+        graph_kwargs = {"allowed_workspace_scope": allowed_workspace_scope} if allowed_workspace_scope else {}
         sentence_graph = (
             engram.graph_lookup(sentence, evaluation_time=selected_evaluation_time, **graph_kwargs) if graph_needed else ""
         )
@@ -360,7 +360,7 @@ def pattern_query(
 
     if not responses:
         selected_act = turn_dialogue_acts[-1] if turn_dialogue_acts else ""
-        graph_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
+        graph_kwargs = {"allowed_workspace_scope": allowed_workspace_scope} if allowed_workspace_scope else {}
         graph_response = (
             engram.graph_lookup(text, evaluation_time=selected_evaluation_time, **graph_kwargs)
             if include_graph and len(sentences) > 1
@@ -446,7 +446,7 @@ def process_statement_template(
     speaker: str,
     response_state: dict,
     render_info=(),
-    allowed_owner_id: str = "",
+    allowed_workspace_scope: str = "",
 ) -> str:
     """Process a statement's template with context.
 
@@ -481,7 +481,7 @@ def process_statement_template(
         vocabulary_count=len(engram.keywords),
         graph_fn=engram.graph_read_fn,
         evaluation_time=evaluation_time,
-        allowed_owner_id=allowed_owner_id,
+        allowed_workspace_scope=allowed_workspace_scope,
     )
 
     context["response_state"] = response_state
@@ -535,7 +535,7 @@ def process_statement_template(
                         learn_fn=context.get("learn_fn", ()),
                         graph_fn=engram.graph_read_fn,
                         evaluation_time=context.get("evaluation_time", ""),
-                        allowed_owner_id=context.get("allowed_owner_id", ""),
+                        allowed_workspace_scope=context.get("allowed_workspace_scope", ""),
                     )
                     template_to_process = redirect_stmt.get("template", {}) or redirect_stmt.get("text", "")
                     new_context["response_state"] = response_state

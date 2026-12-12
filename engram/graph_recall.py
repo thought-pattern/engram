@@ -208,7 +208,7 @@ def graph_vector_propositions(
     *,
     limit: int = 0,
     evaluation_time: str = "",
-    allowed_owner_id: str = "",
+    allowed_workspace_scope: str = "",
 ) -> list:
     """Return active semantic Proposition hits for ``text``.
 
@@ -224,14 +224,14 @@ def graph_vector_propositions(
     row_limit = max(1, min(MAX_GRAPH_VECTOR_LIMIT, limit)) if limit else graph_config.get("vector_limit", 0)
     try:
         embedding = engram.encode_graph_query(text)
-        owner_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
+        scope_kwargs = {"allowed_workspace_scope": allowed_workspace_scope} if allowed_workspace_scope else {}
         rows = search(
             embedding,
             index_name=graph_config.get("vector_index_name", ""),
             limit=row_limit,
             min_similarity=float(graph_config.get("vector_min_similarity", 0.0)),
             evaluation_time=evaluation_time or format_utc_timestamp(engram.clock()),
-            **owner_kwargs,
+            **scope_kwargs,
         )
         if not isinstance(rows, list):
             raise RuntimeError("vector Proposition search returned an invalid collection")
@@ -673,7 +673,7 @@ def strict_relation_one_hop_projections(
     return result
 
 
-def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_owner_id: str = "") -> str:
+def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_workspace_scope: str = "") -> str:
     """Look up information in the knowledge graph based on input text.
 
     Extracts entities from the text and queries the graph for related
@@ -684,9 +684,9 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_owner_
         evaluation_time: Optional canonical UTC evaluation timestamp. The
             shared runtime supplies this so every interface evaluates
             temporal graph assertions against the same request clock.
-        allowed_owner_id: Optional owner identifier restricting recall to
-            public facts and workspace facts owned by that identifier; empty
-            excludes workspace-owned facts.
+        allowed_workspace_scope: Optional workspace scope restricting recall to
+            independently public unscoped facts and facts in that exact
+            workspace; empty excludes all workspace-scoped facts.
 
     Returns:
         Response string if graph has relevant info, otherwise an empty string.
@@ -713,7 +713,7 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_owner_
                     {
                         "name": entity.get("text", ""),
                         "evaluation_time": selected_evaluation_time,
-                        "allowed_owner_id": allowed_owner_id,
+                        "allowed_workspace_scope": allowed_workspace_scope,
                     },
                     raise_on_failure=True,
                 )
@@ -729,7 +729,7 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_owner_
                     {
                         "keyword": keyword,
                         "evaluation_time": selected_evaluation_time,
-                        "allowed_owner_id": allowed_owner_id,
+                        "allowed_workspace_scope": allowed_workspace_scope,
                     },
                     raise_on_failure=True,
                 )
@@ -740,7 +740,7 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_owner_
         if facts:
             result = format_graph_facts(facts)
             return result
-        vector_kwargs = {"allowed_owner_id": allowed_owner_id} if allowed_owner_id else {}
+        vector_kwargs = {"allowed_workspace_scope": allowed_workspace_scope} if allowed_workspace_scope else {}
         vector_facts = graph_records_to_facts(
             engram.graph_vector_propositions(text, limit=5, evaluation_time=selected_evaluation_time, **vector_kwargs)
         )

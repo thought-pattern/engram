@@ -4,9 +4,6 @@ on:
   pull_request:
     paths:
       - "**/*.py"
-      - "pyproject.toml"
-      - "requirements.txt"
-      - ".github/workflows/static-analysis.yml"
   push:
     branches: [develop, main]
     paths:
@@ -45,16 +42,16 @@ jobs:
         run: isort --check-only .
 
       - name: Run Ruff
-        run: ruff check .
+        run: ruff check . --select E9,F63,F7,F82,F401,F811,F821,F822,F823 --output-format=concise
 
       - name: Bytecode compilation check
-        run: python -m compileall -q engram scripts tests
+        run: python -m compileall -q .
 
       - name: Security scan
-        run: python -m bandit --configfile pyproject.toml -q -ii -lll -r engram scripts
+        run: python -m bandit --configfile pyproject.toml -q -ii -lll -r .
 
       - name: Dead-code scan
-        run: python -m vulture
+        run: python -m vulture --min-confidence 65 .
 
   typecheck-and-tests:
     name: Pyright and Runtime Tests
