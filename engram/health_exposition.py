@@ -53,16 +53,15 @@ def health_exposition(snapshot: dict) -> str:
         try:
             started = datetime.fromisoformat(started_at)
         except ValueError:
-            pass
-        else:
-            if started.tzinfo is not None:
-                append_metric(
-                    lines,
-                    "tapestry_component_start_time_seconds",
-                    "gauge",
-                    "Owner start time since Unix epoch.",
-                    [(started.timestamp(), labels)],
-                )
+            started = False
+        if isinstance(started, datetime) and started.tzinfo:
+            append_metric(
+                lines,
+                "tapestry_component_start_time_seconds",
+                "gauge",
+                "Owner start time since Unix epoch.",
+                [(started.timestamp(), labels)],
+            )
     active = snapshot.get("active_work")
     if type(active) is list:
         append_metric(
