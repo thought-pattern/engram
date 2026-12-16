@@ -41,7 +41,7 @@ from engram.models import (
     session_update_dialogue,
 )
 from engram.nlp import extract_fact, input_kind
-from engram.pattern import PatternMatcher, match_first, pattern_word_count
+from engram.pattern import EMPTY_PATH_SET, PatternMatcher, is_pure_wildcard, match_first, pattern_word_count
 from engram.polish import polish_response
 from engram.substitutions import expand_contractions, get_all_input_subs, split_sentences
 from engram.template import template_context
@@ -51,12 +51,28 @@ from engram.validation import format_utc_timestamp
 logger = logging_getLogger("engram.core")
 
 
-def match_for(engram, owner: str, text: str, that: str = "", topic: str = "", *, include_spans: bool = False) -> tuple:
+def match_for(
+    engram,
+    owner: str,
+    text: str,
+    that: str = "",
+    topic: str = "",
+    *,
+    include_spans: bool = False,
+    excluded_paths: set = EMPTY_PATH_SET,
+) -> tuple:
     """Match one sentence in ``owner``'s chat; return (owner of the match, match) or ()."""
     scoped = [("", engram.pattern_matcher)]
     if owner in engram.human_matchers:
         scoped.insert(0, (owner, engram.human_matchers.get(owner, engram.pattern_matcher)))
-    found = match_first(tuple(matcher for _, matcher in scoped), text, that=that, topic=topic, include_spans=include_spans)
+    found = match_first(
+        tuple(matcher for _, matcher in scoped),
+        text,
+        that=that,
+        topic=topic,
+        include_spans=include_spans,
+        excluded_paths=excluded_paths,
+    )
     if len(found) != 2:
         result = ()
         return result
@@ -64,6 +80,57 @@ def match_for(engram, owner: str, text: str, that: str = "", topic: str = "", *,
     matched = found[1]
     result = (scoped[position][0], matched)
     return result
+
+
+def statement_is_unknown_catchall(statement: dict) -> bool:
+    """Whether ``statement`` is an explicit ``unknown: true`` catch-all category."""
+    if not statement:
+        return False
+    template = statement.get("template", {})
+    unknown = bool(statement.get("unknown", False)) or (type(template) is dict and template.get("unknown", False) is True)
+    return unknown
+
+
+def resolve_match_for(
+    engram,
+    owner: str,
+    text: str,
+    that: str = "",
+    topic: str = "",
+    *,
+    include_spans: bool = False,
+) -> tuple:
+    """Resolve ``text`` for ``owner``, letting a known category beat an earlier ``unknown: true`` catch-all.
+
+    Returns ``(scoped_match, selected_statement)`` or ``((), {})``. The caller holds ``statement_lock``.
+    """
+    excluded_paths: set = set()
+    first_fallback: tuple = ((), {})
+    while True:
+        scoped_match = engram.match_for(
+            owner,
+            text,
+            that=that,
+            topic=topic,
+            include_spans=include_spans,
+            excluded_paths=excluded_paths,
+        )
+        if not scoped_match:
+            return first_fallback
+        match_owner, result = scoped_match
+        matched_pattern, matched_topic, matched_that = result[4], result[5], result[6]
+        if first_fallback[0] and is_pure_wildcard(matched_pattern):
+            return first_fallback
+        selected = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
+        if not selected or not statement_is_unknown_catchall(selected):
+            resolved = (scoped_match, selected)
+            return resolved
+        if not first_fallback[0]:
+            first_fallback = (scoped_match, selected)
+        path_key = PatternMatcher.path_key({"pattern": matched_pattern, "that": matched_that, "topic": matched_topic})
+        if path_key in excluded_paths:
+            return first_fallback
+        excluded_paths.add(path_key)
 
 
 def statement_for_match(engram, matched_pattern: str, matched_topic: str, matched_that: str, owner: str) -> dict:
@@ -262,19 +329,16 @@ def pattern_query(
         with engram.statement_lock:
             # ``sentence`` was already expanded before it was split. Expanding
             # it again would apply a custom substitution twice.
-            scoped_match = engram.match_for(
+            # Resolve the winning statement before learning publishes new facts,
+            # so a newly learned replacement cannot answer the sentence that taught it.
+            scoped_match, selected = resolve_match_for(
+                engram,
                 speaker,
                 sentence,
                 that=engram.expand_for_match(that),
                 topic=engram.expand_for_match(topic),
                 include_spans=True,
             )
-            if scoped_match:
-                match_owner, result = scoped_match
-                _, _, _, _, matched_pattern, matched_topic, matched_that, _ = result
-                # Resolve the winning statement before learning publishes new facts,
-                # so a newly learned replacement cannot answer the sentence that taught it.
-                selected = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
 
         # Fact admission belongs to the observed human turn, not to the
         # availability of a scripted response. Match first so a newly
@@ -499,19 +563,19 @@ def process_statement_template(
         current_topic = str(context.get("predicates", {}).get("topic", topic))
         expanded_pattern = engram.expand_for_match(pattern)
         with engram.statement_lock:
-            scoped_match = engram.match_for(
+            scoped_match, redirect_stmt = resolve_match_for(
+                engram,
                 speaker,
                 expanded_pattern,
                 that=engram.expand_for_match(that),
                 topic=engram.expand_for_match(current_topic),
                 include_spans=True,
             )
-        if scoped_match:
-            match_owner, result = scoped_match
-            _, new_captured, new_thatstars, new_topicstars, matched_pattern, matched_topic, matched_that, new_star_spans = result
+        if scoped_match and redirect_stmt:
+            _, result = scoped_match
+            _, new_captured, new_thatstars, new_topicstars, _, _, _, new_star_spans = result
             new_captured = restore_capture_case(new_captured, expanded_pattern, spans=new_star_spans)
             with engram.mutation_lock, engram.statement_lock:
-                redirect_stmt = engram.statement_for_match(matched_pattern, matched_topic, matched_that, match_owner)
                 if redirect_stmt:
                     new_context = template_context(
                         stars=new_captured,

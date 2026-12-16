@@ -234,7 +234,18 @@ def specific_pattern_result(result: tuple) -> tuple:
     return result
 
 
-def match_first(matchers: tuple, text: str, that: str = "", topic: str = "", *, include_spans: bool = False) -> tuple:
+EMPTY_PATH_SET: set = set()
+
+
+def match_first(
+    matchers: tuple,
+    text: str,
+    that: str = "",
+    topic: str = "",
+    *,
+    include_spans: bool = False,
+    excluded_paths: set = EMPTY_PATH_SET,
+) -> tuple:
     """Match input through several matchers; return (position, match) for the winner, or ().
 
     ``that`` is the previous reply. Only its last sentence is matched, and it
@@ -256,7 +267,15 @@ def match_first(matchers: tuple, text: str, that: str = "", topic: str = "", *, 
     sources = (words, that_words, topic_words)
     catchall = ()
     for position, matcher in enumerate(matchers):
-        found = matcher.match_words(words, that_words, topic_words, "exact", sources, include_spans=include_spans)
+        found = matcher.match_words(
+            words,
+            that_words,
+            topic_words,
+            "exact",
+            sources,
+            include_spans=include_spans,
+            excluded_paths=excluded_paths,
+        )
         if found and not is_pure_wildcard(found[4]):
             result = (position, found)
             return result
@@ -277,6 +296,7 @@ def match_first(matchers: tuple, text: str, that: str = "", topic: str = "", *, 
                     sources,
                     include_spans=include_spans,
                     skip_pure_wildcard=True,
+                    excluded_paths=excluded_paths,
                 )
             )
             if found:
@@ -757,6 +777,7 @@ class PatternMatcher:
         *,
         include_spans: bool = False,
         skip_pure_wildcard: bool = False,
+        excluded_paths: set = EMPTY_PATH_SET,
     ) -> tuple:
         """Walk the pattern, then its that segment, then its topic segment.
 
@@ -777,6 +798,7 @@ class PatternMatcher:
                         sources,
                         include_spans=include_spans,
                         skip_pure_wildcard=skip_pure_wildcard,
+                        excluded_paths=excluded_paths,
                     )
                     return found
 
@@ -793,6 +815,7 @@ class PatternMatcher:
                 sources,
                 include_spans=include_spans,
                 skip_pure_wildcard=skip_pure_wildcard,
+                excluded_paths=excluded_paths,
             )
             return found
 
@@ -810,6 +833,7 @@ class PatternMatcher:
         *,
         include_spans: bool = False,
         skip_pure_wildcard: bool = False,
+        excluded_paths: set = EMPTY_PATH_SET,
     ) -> tuple:
         """Take the category below a pattern or that leaf; a matching topic beats no topic."""
         if "topic" in node.segments:
@@ -823,6 +847,7 @@ class PatternMatcher:
                     sources,
                     include_spans=include_spans,
                     skip_pure_wildcard=skip_pure_wildcard,
+                    excluded_paths=excluded_paths,
                 )
                 return taken
 
@@ -838,6 +863,7 @@ class PatternMatcher:
             sources,
             include_spans=include_spans,
             skip_pure_wildcard=skip_pure_wildcard,
+            excluded_paths=excluded_paths,
         )
         return taken
 
@@ -851,6 +877,7 @@ class PatternMatcher:
         *,
         include_spans: bool = False,
         skip_pure_wildcard: bool = False,
+        excluded_paths: set = EMPTY_PATH_SET,
     ) -> tuple:
         """Return the match tuple for a leaf category, or empty when the leaf is bare."""
         category = node.category
@@ -860,6 +887,17 @@ class PatternMatcher:
         if skip_pure_wildcard and is_pure_wildcard(category.get("pattern", "")):
             result = ()
             return result
+        if excluded_paths:
+            path_key = PatternMatcher.path_key(
+                {
+                    "pattern": category.get("pattern", ""),
+                    "that": category.get("that", ""),
+                    "topic": category.get("topic", ""),
+                }
+            )
+            if path_key in excluded_paths:
+                result = ()
+                return result
         words, that_words, topic_words = sources
         base = (
             category.get("response", ""),

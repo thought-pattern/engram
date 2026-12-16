@@ -207,6 +207,9 @@ def load_conversation_tables(engram, settings: dict) -> None:
     properties_file = settings.get("properties_file", "")
     if properties_file:
         bot_properties.update(read_string_map(properties_file, "properties"))
+    inline_properties = settings.get("bot_properties", {})
+    if isinstance(inline_properties, dict):
+        bot_properties.update(inline_properties)
     bot_properties["name"] = settings.get("bot_name", DEFAULT_BOT_NAME).strip()
     word_sets = engram.pattern_matcher.word_sets()
     for path in settings.get("set_files", []):

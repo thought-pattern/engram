@@ -345,8 +345,23 @@ def conversation_optional_path(entry, label: str) -> str:
     return result
 
 
+def conversation_bot_properties(entries) -> dict:
+    """Validate optional inline bot properties as a flat mapping of non-empty string keys to strings."""
+    if not isinstance(entries, dict):
+        raise ValueError("conversation bot_properties must be an object")
+    properties = {}
+    for key, value in entries.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("conversation bot_properties keys must be non-empty strings")
+        if not isinstance(value, str):
+            raise ValueError("conversation bot_properties values must be strings")
+        properties[key.strip()] = value
+    return properties
+
+
 def conversation_config(
     bot_name: str = DEFAULT_BOT_NAME,
+    bot_properties: dict = EMPTY_CONFIG,
     seed_files=(),
     duplicate_policy: str = DEFAULT_CONVERSATION_DUPLICATE_POLICY,
     set_files=(),
@@ -364,6 +379,10 @@ def conversation_config(
     this runs. Set, map, property, predicate, and substitution files load before
     the categories. This function does not require the files to exist.
 
+    ``bot_properties`` accepts an optional flat mapping of string bot property
+    names to string values, overlaid after ``properties_file`` while ``bot_name``
+    always sets the ``name`` property.
+
     ``duplicate_policy`` is ``error``, ``last``, or ``first``. ``error`` rejects
     a repeated pattern before anything is stored. ``last`` keeps the later
     file's pair. ``first`` keeps the earlier pair.
@@ -374,6 +393,7 @@ def conversation_config(
         raise ValueError("conversation duplicate_policy must be error, last, or first")
     config = {
         "bot_name": bot_name.strip(),
+        "bot_properties": conversation_bot_properties(bot_properties),
         "seed_files": conversation_path_list(seed_files, "seed_files"),
         "duplicate_policy": duplicate_policy,
         "set_files": conversation_path_list(set_files, "set_files"),
