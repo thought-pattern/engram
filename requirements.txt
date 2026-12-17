@@ -59,7 +59,7 @@ click==8.5.1
 cloudpathlib==0.26.0
 colorama==0.4.6
 cymem==2.0.16
-cryptography==50.0.2
+cryptography==51.0.1
 defusedxml==0.7.1
 h11==0.16.0
 httpcore==1.0.9
