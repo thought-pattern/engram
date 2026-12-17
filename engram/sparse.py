@@ -822,14 +822,12 @@ def search_sparse_working_set(
     # Every posting names a document of the same state, so the document lookups
     # below always find one; an empty default could never match the scope.
     documents = state.get("documents", {})
-    use_allowed_set = isinstance(allowed_statement_ids, set)
-    use_allowed_predicate = callable(allowed_predicate)
     allowed_cache: dict[str, bool] = {}
 
     def statement_allowed(sid: str) -> bool:
-        if use_allowed_set:
+        if isinstance(allowed_statement_ids, set):
             return sid in allowed_statement_ids
-        if use_allowed_predicate:
+        if callable(allowed_predicate):
             cached = allowed_cache.get(sid)
             if cached is None:
                 cached = bool(allowed_predicate(sid))
@@ -1112,6 +1110,8 @@ def search_sparse_index(
         terms.update(f"g:{ngram}" for ngram in character_ngrams(identifier))
     # Reserve the request's population map and per-term query state before
     # building either, so an exhausted budget refuses without that work.
+    if not isinstance(artifacts, (dict, tuple, list)):
+        raise InvalidRequestError("sparse artifacts must be a mapping or sequence")
     state_memory = len(artifacts) * SPARSE_POPULATION_REFERENCE_BYTES + 512 + len(terms) * SPARSE_TERM_WORKING_BYTES
     remaining_memory = max_working_memory_bytes - state_memory
     if remaining_memory < 1:
@@ -1234,7 +1234,9 @@ def search_sparse_artifacts(
             source_state_generation=source_state_generation,
         )
         return result
-    artifact_tuple = tuple(artifacts.values()) if isinstance(artifacts, dict) else artifacts
+    if not isinstance(artifacts, (dict, tuple, list)):
+        raise InvalidRequestError("sparse artifacts must be a mapping or sequence")
+    artifact_tuple = tuple(artifacts.values()) if isinstance(artifacts, dict) else tuple(artifacts)
     construction = index_sparse_artifacts(
         artifact_tuple,
         scope=validated_scope,
@@ -1271,7 +1273,7 @@ def search_sparse_artifacts(
     allowed_ids: object = ()
     if callable(artifact_filter):
         selected_ids: set[str] = set()
-        for art in artifacts:
+        for art in artifact_tuple:
             validated_art = art if trusted_artifacts else validate_cached_response_artifact(art)
             if artifact_filter(validated_art):
                 selected_ids.add(validated_art.get("statement_id", ""))

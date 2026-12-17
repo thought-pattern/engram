@@ -751,7 +751,7 @@ def test_close_waits_for_an_active_core_operation(monkeypatch) -> None:
             close_progress.set()
 
     monkeypatch.setattr(core, "resolution_condition", ObservedCondition())
-    runtime.send = delayed_send
+    setattr(runtime, "send", delayed_send)
     with ThreadPoolExecutor(max_workers=2) as executor:
         chat_future = executor.submit(core.chat, "Alice", "hello")
         try:

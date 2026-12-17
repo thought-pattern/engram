@@ -588,7 +588,7 @@ def test_deadline_does_not_proposition_to_roll_back_started_core_work() -> None:
         result = original_chat(human_id, text, conversation_token=conversation_token)
         return result
 
-    core.chat = delayed_chat
+    setattr(core, "chat", delayed_chat)
     with running_server(core) as (_, _, stub):
         stub.StartConversation(engram_pb2.StartConversationRequest(human_id="Alice"))
         with pytest_raises(grpc_RpcError) as deadline:
@@ -614,7 +614,7 @@ def test_graceful_shutdown_drains_an_in_flight_rpc(monkeypatch) -> None:
         result = original_chat(human_id, text, conversation_token=conversation_token)
         return result
 
-    core.chat = delayed_chat
+    setattr(core, "chat", delayed_chat)
     server = EngramGrpcServer(core, bind_address="127.0.0.1:0")
     channel = grpc_insecure_channel(server.start())
     stub = EngramServiceStub(channel)
