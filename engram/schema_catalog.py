@@ -450,7 +450,8 @@ def live_catalog(index_rows: list[dict], constraint_rows: list[dict], vector_row
         catalog.get("vector_indexes", []).append(
             {
                 "name": str(row.get("index_name", "") or ""),
-                "label": str(row.get("label", "") or ""),
+                # Memgraph 3.15 writes the label with the colon of its Cypher form (":Proposition"); 3.9 writes the name alone.
+                "label": str(row.get("label", "") or "").removeprefix(":"),
                 "property": str(row.get("property", "") or ""),
                 "index_type": "edge" if "edge" in index_type.casefold() else "node",
                 "dimension": int(row.get("dimension", 0) or 0),
