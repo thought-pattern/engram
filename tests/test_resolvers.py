@@ -473,6 +473,7 @@ def test_support_semantic_vertical_fixed_query_to_full_record(monkeypatch) -> No
         "query_embedding": [0.0, 1.0],
         "min_similarity": 0.45,
         "evaluation_time": evaluation_time,
+        "allowed_workspace_scope": "",
     }
     assert calls[1][1] == {**reach, "window": frame_budget.get("max_candidates", 0)}
     current_basis = {

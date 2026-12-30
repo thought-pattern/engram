@@ -52,6 +52,22 @@ GRAPH_FACT_RETURN = (
     "subject.primary_label AS subject, " + GRAPH_FACT_PREDICATE_TEXT + " AS predicate, "
     "object.primary_label AS object"
 )
+# How many facts one reply may hold, and how many rows a read brings for the reply to be chosen from.
+GRAPH_REPLY_FACT_LIMIT = 5
+GRAPH_FACT_ROW_LIMIT = 25
+# The end of the reads that search facts for a question: the facts that say the most of its ``$keywords`` come first, the
+# shorter one first among equals, and one that says fewer than ``$least`` of them is left out.
+GRAPH_FACTS_BY_QUESTION = (
+    "WITH DISTINCT proposition, subject, predicate, object, "
+    "toLower(subject.primary_label + ' ' + " + GRAPH_FACT_PREDICATE_TEXT + " + ' ' + object.primary_label) AS statement "
+    "WITH proposition, subject, predicate, object, statement, "
+    "size([keyword IN $keywords WHERE statement CONTAINS keyword]) AS named "
+    "WHERE named >= $least "
+    "RETURN proposition.id AS proposition_id, subject.primary_label AS subject, "
+    + GRAPH_FACT_PREDICATE_TEXT
+    + " AS predicate, object.primary_label AS object, named "
+    "ORDER BY named DESC, size(statement), proposition_id LIMIT " + str(GRAPH_FACT_ROW_LIMIT)
+)
 GRAPH_ENTITY_FACTS_QUERY = (
     "MATCH (proposition:Proposition)-[:USES_PREDICATE]->(predicate:Predicate) "
     + GRAPH_FACT_ARGUMENTS
@@ -63,23 +79,16 @@ GRAPH_ENTITY_FACTS_QUERY = (
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
     + GRAPH_FACT_OWNERSHIP_GUARD
-    + GRAPH_FACT_RETURN
-    + " LIMIT 5"
+    + GRAPH_FACTS_BY_QUESTION
 )
 GRAPH_KEYWORD_FACTS_QUERY = (
     "MATCH (proposition:Proposition)-[:USES_PREDICATE]->(predicate:Predicate) "
     + GRAPH_FACT_ARGUMENTS
-    + "AND (toLower(subject.primary_label) CONTAINS toLower($keyword) "
-    "OR toLower(object.primary_label) CONTAINS toLower($keyword) "
-    "OR toLower("
-    + GRAPH_FACT_PREDICATE_TEXT
-    + ") CONTAINS toLower($keyword)) "
     + GRAPH_FACT_ACTIVE
     + GRAPH_SPO_MEANING_GUARD
     + GRAPH_FACT_VALID_AT_EVALUATION
     + GRAPH_FACT_OWNERSHIP_GUARD
-    + GRAPH_FACT_RETURN
-    + " LIMIT 3"
+    + GRAPH_FACTS_BY_QUESTION
 )
 # The similarity of a vector index row. A cosine distance cannot fall below 0, but the index's single-precision
 # arithmetic returns one a float32 epsilon below 0 for a query equal to a stored embedding, and the similarity read

@@ -420,6 +420,10 @@ def pattern_query(
 
     known_candidates = [item for item in candidates if not item.get("unknown", False) and item.get("response", "")]
     active_candidates = known_candidates if known_candidates else candidates
+    # The floor's prompt to another sentence of the turn ("What else is in there?") invites more from a human who was
+    # told nothing; joined to an answer from the graph it is no part of the answer.
+    if any(not item.get("statement", {}) for item in active_candidates):
+        active_candidates = [item for item in active_candidates if item.get("statement", {}).get("pattern", "") != "*"]
     responses = [item.get("response", "") for item in active_candidates if item.get("response", "")]
 
     if not responses:

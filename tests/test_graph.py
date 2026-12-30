@@ -51,7 +51,7 @@ class MockGraphClient:
         predicate = params.get("predicate", "")
         obj = params.get("object", "")
         name = params.get("name", "")
-        keyword = params.get("keyword", "")
+        keywords = params.get("keywords", [])
 
         if "CREATE" in query_upper or "MERGE" in query_upper:
             # Triple write (canonical Proposition or a generic relationship create).
@@ -97,12 +97,16 @@ class MockGraphClient:
                     elif same(proposition.get("object", ""), name):
                         rows.append({"relation": relation, "target": proposition.get("subject", ""), **proposition})
                 return rows
-            # Keyword fallback: entity whose label contains the keyword.
-            if keyword:
+            # Facts that say at least ``least`` of the question's words.
+            if keywords:
                 result = [
                     dict(proposition)
                     for proposition in self.propositions
-                    if keyword.lower() in proposition.get("subject", "").lower()
+                    if sum(
+                        word in " ".join(str(proposition.get(part, "")) for part in ("subject", "predicate", "object")).lower()
+                        for word in keywords
+                    )
+                    >= params.get("least", 0)
                 ]
                 return result
             result = []

@@ -19,6 +19,7 @@ from engram.constants import MAX_GRAPH_VECTOR_LIMIT
 from engram.constants_graph import (
     GRAPH_ENTITY_FACTS_QUERY,
     GRAPH_KEYWORD_FACTS_QUERY,
+    GRAPH_REPLY_FACT_LIMIT,
     MAX_PROPOSITION_PROJECTION_ROWS,
     MAX_STRUCTURED_PROPOSITION_PROJECTION_TERMS,
     UNCONSTRAINED_ASSERTION_BASIS,
@@ -26,6 +27,7 @@ from engram.constants_graph import (
 )
 from engram.constants_relation import MAX_RELATION_CANDIDATES, MAX_RELATION_PLAN_ROWS
 from engram.errors import failure_origin
+from engram.fact_selection import facts_for_question, question_terms
 from engram.graph import (
     MemGraphConnection,
     canonical_entity_match_from_graph_row,
@@ -91,23 +93,6 @@ def open_by_id_projection_batch(proposition_ids: list[str]) -> Token:
 
 def close_by_id_projection_batch(token: Token) -> None:
     BY_ID_PROJECTION_BATCH.reset(token)
-
-
-def graph_records_to_facts(records: list) -> list[tuple[str, str, str]]:
-    """Turn canonical graph rows into complete fact tuples."""
-    facts = []
-    seen: set[tuple[str, str, str]] = set()
-    for record in records:
-        subject = record.get("subject", "")
-        predicate = record.get("predicate", "")
-        obj = record.get("object", "")
-        fact = (subject, predicate, obj)
-        identity = (" ".join(subject.split()), " ".join(predicate.split()).casefold(), " ".join(obj.split()))
-        if subject and predicate and obj and identity not in seen:
-            seen.add(identity)
-            facts.append(fact)
-    result = facts
-    return result
 
 
 def format_graph_facts(facts: list[tuple[str, str, str]]) -> str:
@@ -676,8 +661,9 @@ def strict_relation_one_hop_projections(
 def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_workspace_scope: str = "") -> str:
     """Look up information in the knowledge graph based on input text.
 
-    Extracts entities from the text and queries the graph for related
-    information. Returns a natural language response if found.
+    Reads the facts that name what the question names, say its words or are
+    nearest to it in meaning, and phrases the ones that answer it
+    (``fact_selection.facts_for_question``).
 
     Args:
         text: Human input text.
@@ -701,50 +687,30 @@ def graph_lookup(engram, text: str, *, evaluation_time: str = "", allowed_worksp
     result = ""
     failed = False
     try:
-        entities = extract_entities(text)
-        facts = []
-        if entities:
-            # Query the canonical graph for each entity. The Proposition node
-            # carries the rendered subject/predicate/object projection, so one
-            # query covers the entity in either the subject or object role.
-            for entity in entities:
-                records = engram.graph_query(
-                    GRAPH_ENTITY_FACTS_QUERY,
-                    {
-                        "name": entity.get("text", ""),
-                        "evaluation_time": selected_evaluation_time,
-                        "allowed_workspace_scope": allowed_workspace_scope,
-                    },
-                    raise_on_failure=True,
-                )
-                facts.extend(graph_records_to_facts(records))
-        if not facts:
-            # Keyword fallback: match a canonical Entity whose primary label
-            # contains a query keyword when no entity was extracted or entity
-            # lookup returned zero matching rows.
-            keywords = tuple(dict.fromkeys(extract_keywords(normalize(text), engram.config.get("stopwords", set()))))
-            for keyword in keywords:
-                records = engram.graph_query(
-                    GRAPH_KEYWORD_FACTS_QUERY,
-                    {
-                        "keyword": keyword,
-                        "evaluation_time": selected_evaluation_time,
-                        "allowed_workspace_scope": allowed_workspace_scope,
-                    },
-                    raise_on_failure=True,
-                )
-                facts.extend(graph_records_to_facts(records))
-        facts = graph_records_to_facts(
-            [{"subject": subject, "predicate": predicate, "object": obj} for subject, predicate, obj in facts]
-        )
-        if facts:
-            result = format_graph_facts(facts)
+        terms = question_terms(text, engram.config.get("stopwords", set()))
+        if not terms:
             return result
+        params = {
+            "keywords": list(terms.values()),
+            "evaluation_time": selected_evaluation_time,
+            "allowed_workspace_scope": allowed_workspace_scope,
+        }
+        rows = []
+        # The facts of an entity the question names, by its label or an alias, in either role.
+        for name in dict.fromkeys(entity.get("text", "") for entity in extract_entities(text)):
+            records = engram.graph_query(GRAPH_ENTITY_FACTS_QUERY, {**params, "name": name, "least": 0}, raise_on_failure=True)
+            rows.extend({**record, "asked_name": name} for record in records)
+        # The facts that say the question's words, whatever they are about: two of them, or its only one.
+        rows.extend(engram.graph_query(GRAPH_KEYWORD_FACTS_QUERY, {**params, "least": min(2, len(terms))}, raise_on_failure=True))
+        # The facts nearest in meaning, which may say it in other words.
         vector_kwargs = {"allowed_workspace_scope": allowed_workspace_scope} if allowed_workspace_scope else {}
-        vector_facts = graph_records_to_facts(
-            engram.graph_vector_propositions(text, limit=5, evaluation_time=selected_evaluation_time, **vector_kwargs)
+        rows.extend(
+            engram.graph_vector_propositions(
+                text, limit=GRAPH_REPLY_FACT_LIMIT, evaluation_time=selected_evaluation_time, **vector_kwargs
+            )
         )
-        result = format_graph_facts(vector_facts) if vector_facts else ""
+        facts = facts_for_question(terms, rows)
+        result = format_graph_facts(facts) if facts else ""
         return result
     except RuntimeError as err:
         failed = True
