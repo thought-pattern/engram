@@ -136,7 +136,12 @@ def test_load_config_absolute_seed_path_stays_absolute(tmp_path):
 
 def test_example_template_example_parses():
     repo_root = Path(__file__).resolve().parents[1]
+    defaults = engram_config()
     cfg = load_config(str(repo_root / "config.example.yml"))
     assert isinstance(cfg, dict)
-    assert "conversation" in cfg
-    assert cfg.get("conversation", {}) == engram_config().get("conversation", {})
+    assert set(cfg) == set(defaults)
+    conversation = cfg.get("conversation", {})
+    assert isinstance(conversation, dict)
+    assert set(conversation) == set(defaults.get("conversation", {}))
+    assert isinstance(conversation.get("bot_name", ""), str) and conversation.get("bot_name", "").strip()
+    assert isinstance(conversation.get("seed_files", ()), list)

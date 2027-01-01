@@ -1149,20 +1149,29 @@ def test_removal_in_place_matches_a_full_rebuild():
         for pm in (stemming, plain):
             pm.add_pattern(entry[0], entry[1], that=entry[2], topic=entry[3])
 
+    survivors = list(added)
     for step in range(120):
         pattern, _, that, topic = random.choice(added)
+        match_index = next(
+            (idx for idx, entry in enumerate(survivors) if (entry[0], entry[2], entry[3]) == (pattern, that, topic)),
+            -1,
+        )
+        expected_removed = match_index >= 0
+        if expected_removed:
+            survivors.pop(match_index)
         for pm in (stemming, plain):
-            pm.remove_pattern(pattern, that=that, topic=topic)
+            assert pm.remove_pattern(pattern, that=that, topic=topic) is expected_removed
         if step % 20:
             continue
         for pm in (stemming, plain):
+            assert len(pm) == len(survivors)
             rebuilt = PatternMatcher(use_stemming=pm.internal_use_stemming, use_lemmatization=pm.internal_use_lemmatization)
-            for category in pm.internal_patterns:
+            for entry_pattern, entry_response, entry_that, entry_topic in survivors:
                 rebuilt.add_pattern(
-                    category.get("pattern", ""),
-                    category.get("response", ""),
-                    that=category.get("that", ""),
-                    topic=category.get("topic", ""),
+                    entry_pattern,
+                    entry_response,
+                    that=entry_that,
+                    topic=entry_topic,
                 )
             for probe in probes:
                 for that_text, topic_text in contexts:

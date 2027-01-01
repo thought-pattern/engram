@@ -144,6 +144,7 @@ def sparse_outcome(core: EngramCore) -> dict:
 
 
 def artifact_scenarios(size: int, iterations: int) -> dict:
+    """Measure resolution and accepted-response mutation scenarios at one store size."""
     if size < iterations + 2:
         raise ValueError("accepted-response sizes must be at least iterations + 2")
     # Two cores hold the same size accepted responses (size - 1 unrelated plus the target),
@@ -192,11 +193,28 @@ def artifact_scenarios(size: int, iterations: int) -> dict:
     def learn() -> dict:
         number = next(sequence)
         result = core.learn_response(f"scale learned question {number}", f"Scale learned answer {number}.", f"learn-{number}")
+        if result.get("learned", False) is not True or result.get("idempotent", False) is not False:
+            raise ValueError(f"learn_response did not commit a new artifact: {result.get('action', '')}")
         return result
 
     def accept(proposal: dict) -> dict:
         candidates = proposal.get("candidates", [])
+        if not candidates:
+            raise ValueError("accept benchmark proposal returned no candidates")
         result = core.resolve(proposal.get("proposal_id", ""), "accepted", candidates[0].get("statement_id", ""), "benchmark")
+        if (
+            result.get("resolved", False) is not True
+            or result.get("outcome", "") != "accepted"
+            or result.get("idempotent", False) is not False
+        ):
+            raise ValueError(f"accept did not commit an accepted verdict: {result.get('outcome', '')}")
+        return result
+
+    def retire(number: int) -> dict:
+        statement_id = f"scale-noise-{number % max(1, size - 1)}"
+        result = core.retire_response(statement_id, "benchmark", f"retire-{number}")
+        if result.get("retired", False) is not True or result.get("idempotent", False) is not False:
+            raise ValueError(f"retire_response did not retire artifact {statement_id}")
         return result
 
     result = {
@@ -218,7 +236,7 @@ def artifact_scenarios(size: int, iterations: int) -> dict:
         "sparse_outcome": sparse_outcome(sparse_core),
         "retire_response": measure_prepared(
             lambda: next(sequence),
-            lambda number: core.retire_response(f"scale-noise-{number % max(1, size - 1)}", "benchmark", f"retire-{number}"),
+            retire,
             iterations,
         ),
     }
@@ -226,6 +244,7 @@ def artifact_scenarios(size: int, iterations: int) -> dict:
 
 
 def pattern_scenarios(size: int, iterations: int) -> dict:
+    """Measure pattern retirement and capacity-evicting chat learning at one store size."""
     # Two engines at capacity, each a catch-all plus size pattern statements: STATIC statements
     # to retire, and DYNAMIC ones with fact learning so a learning chat turn must evict.
     engines = []
@@ -237,8 +256,16 @@ def pattern_scenarios(size: int, iterations: int) -> dict:
     (engram, statement_ids), (full, _) = engines
     victims = iter(statement_ids)
     sequence = itertools_count(1)
+
+    def retire_pattern() -> bool:
+        statement_id = next(victims)
+        retired = engram.retire_statement(statement_id)
+        if not retired:
+            raise ValueError(f"retire_statement did not retire pattern statement {statement_id}")
+        return retired
+
     result = {
-        "pattern_retire": warmed_measure(lambda: engram.retire_statement(next(victims)), iterations),
+        "pattern_retire": warmed_measure(retire_pattern, iterations),
         "chat_learn_at_capacity": warmed_measure(
             lambda: full.pattern_query(f"Zorp{next(sequence)} is blue.", context_id="scale-user"),
             iterations,
@@ -387,6 +414,7 @@ def budget_report(results: list[dict]) -> dict:
 
 
 def run_benchmark(sizes: list[int], pattern_sizes: list[int], trim_sizes: list[int], iterations: int) -> dict:
+    """Run artifact, pattern, and evidence-trim scaling benchmarks and budget checks."""
     results = []
     for size in sizes:
         scenarios = reported(f"artifacts size={size}", lambda size=size: artifact_scenarios(size, iterations))

@@ -91,16 +91,29 @@ def test_terminal_lifecycle_states_are_never_direct_answers(lifecycle, reason) -
 
 
 @pytest_mark.parametrize(
-    ("artifact_changes", "evaluation_time", "reason"),
+    ("artifact_changes", "evaluation_time", "eligible", "reason"),
     [
+        (
+            {
+                "valid_from": NOW,
+                "valid_from_available": True,
+                "valid_until": "2026-08-12T17:00:00Z",
+                "valid_until_available": True,
+            },
+            NOW,
+            True,
+            EligibilityExclusionReason.ELIGIBLE,
+        ),
         (
             {"valid_from": "2026-08-12T17:00:00Z", "valid_from_available": True},
             NOW,
+            False,
             EligibilityExclusionReason.NOT_YET_VALID,
         ),
         (
             {"valid_until": NOW, "valid_until_available": True},
             NOW,
+            False,
             EligibilityExclusionReason.EXPIRED,
         ),
         (
@@ -111,6 +124,7 @@ def test_terminal_lifecycle_states_are_never_direct_answers(lifecycle, reason) -
                 "valid_until_available": True,
             },
             NOW,
+            False,
             EligibilityExclusionReason.VALIDITY_INTERVAL_INVALID,
         ),
     ],
@@ -118,6 +132,7 @@ def test_terminal_lifecycle_states_are_never_direct_answers(lifecycle, reason) -
 def test_validity_interval_is_half_open_and_evaluated_at_request_time(
     artifact_changes,
     evaluation_time,
+    eligible,
     reason,
 ) -> None:
     decision = evaluate_artifact_eligibility(
@@ -126,8 +141,8 @@ def test_validity_interval_is_half_open_and_evaluated_at_request_time(
     )
 
     assert "direct_answer_eligible" in decision
-    assert decision.get("direct_answer_eligible", False) is False
-    assert decision.get("exclusion_reason", EligibilityExclusionReason.ELIGIBLE) == reason
+    assert decision.get("direct_answer_eligible", not eligible) is eligible
+    assert decision.get("exclusion_reason", "") == reason
 
 
 def test_active_current_artifact_is_eligible() -> None:

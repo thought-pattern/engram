@@ -105,19 +105,21 @@ def record_resolution(telemetry: dict, resolution: dict, *, replayed: bool) -> b
         state = result.get("state", ResolverState.FAILED).value
         candidates = result.get("candidates", ())
         candidate_evidence = sum(len(candidate.get("evidence", ())) for candidate in candidates)
-        consumed_evidence = max(0, result.get("consumption", {}).get("evidence", 0) - candidate_evidence)
+        result_consumption = result.get("consumption", {})
+        consumed_evidence = max(0, result_consumption.get("evidence", 0) - candidate_evidence)
         evidence_count = max(
             len(result.get("evidence", ())) + len(result.get("proposition_evidence", ())),
             consumed_evidence,
         )
         states = resolver.get("states", {})
-        resolver["invocations"] = resolver.get("invocations", 0) + 1
         states[state] = states.get(state, 0) + 1
         resolver["candidate_contributions"] = resolver.get("candidate_contributions", 0) + len(candidates)
         resolver["evidence_contributions"] = resolver.get("evidence_contributions", 0) + evidence_count
         if selected_id and any(candidate.get("statement_id", "") == selected_id for candidate in candidates):
             resolver["selected_contributions"] = resolver.get("selected_contributions", 0) + 1
-        record_duration(resolver.get("latency", {}), result.get("consumption", {}).get("elapsed_ns", 0))
+        if result_consumption.get("resolvers", 0) > 0:
+            resolver["invocations"] = resolver.get("invocations", 0) + 1
+            record_duration(resolver.get("latency", {}), result_consumption.get("elapsed_ns", 0))
     return True
 
 

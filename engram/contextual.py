@@ -341,9 +341,10 @@ def enrich_query_frame(
     relation = identity.get("relation", {})
     qualifiers = identity.get("qualifiers", ())
     expected = frame.get("expected_object_type", ExpectedObjectType.UNKNOWN)
+    expected_inferred = expected == ExpectedObjectType.UNKNOWN
     temporal = frame.get("temporal_query", {})
     original_text = frame.get("original_text", "")
-    if expected == ExpectedObjectType.UNKNOWN:
+    if expected_inferred:
         expected = infer_expected_object_type(operator)
     provenance = list(frame.get("inheritance", ()))
     normalized_request = normalize_retrieval_key(original_text)
@@ -372,7 +373,8 @@ def enrich_query_frame(
         operator = classified_operator
         if classification.get("inherited", False):
             provenance.append(inheritance_provenance("operator", classification.get("source_turn", 0)))
-        expected = infer_expected_object_type(operator)
+        if expected_inferred or expected == ExpectedObjectType.UNKNOWN:
+            expected = infer_expected_object_type(operator)
 
     if eligible_previous:
         prior = validate_compact_query_frame(eligible_previous)

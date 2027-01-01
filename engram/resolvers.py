@@ -210,7 +210,8 @@ class ExactResolver:
             },
             diagnostics={"context_signature": contextual.get("context_signature", "")},
         )
-        if encoded_size(candidate_to_dict(candidate)) > budget.get("max_working_memory_bytes", 0):
+        working_memory_bytes = encoded_size(candidate_to_dict(candidate))
+        if working_memory_bytes > budget.get("max_working_memory_bytes", 0):
             result = exhausted_result(self.name, ("working_memory_bytes",))
             return result
         result = resolver_result(
@@ -224,6 +225,7 @@ class ExactResolver:
                 resolvers=1,
                 candidates=1,
                 evidence=len(candidate.get("evidence", ())),
+                working_memory_bytes=working_memory_bytes,
             ),
         )
         return result

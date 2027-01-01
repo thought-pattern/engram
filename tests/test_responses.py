@@ -168,8 +168,14 @@ def test_dynamic_admission_evicts_the_least_recently_used_artifact() -> None:
         "commit-new",
     )
 
-    receipt_code = result.get("receipt", {}).get("result_code", MutationResultCode.REJECTED_CAPACITY)
+    receipt = result.get("receipt", {})
+    receipt_code = receipt.get("result_code", MutationResultCode.REJECTED_CAPACITY)
     assert receipt_code == MutationResultCode.CREATED_WITH_EVICTION
+    assert receipt.get("result", {}).get("evicted_statement_ids", ()) == ("stmt-unused",)
+    assert receipt.get("affected_generations", ()) == (
+        {"statement_id": "stmt-new", "before_generation": 0, "after_generation": 1},
+        {"statement_id": "stmt-unused", "before_generation": 1, "after_generation": 0},
+    )
     artifacts = service.coordinator.snapshot().get("repository", {}).get("artifacts", {})
     assert set(artifacts) == {"stmt-recent", "stmt-new"}
 

@@ -167,7 +167,8 @@ def phrase_fact(subject: str, predicate: str, obj: str) -> str:
     if not frame:
         result = ""
         return result
-    result = frame.format(s=clean_subject, o=clean_object) + "."
+    rendered = frame.format(s=clean_subject, o=clean_object)
+    result = rendered if rendered.endswith(".") else rendered + "."
     return result
 
 

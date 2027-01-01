@@ -906,9 +906,16 @@ def test_orchestrator_keeps_package_unavailable_when_producer_has_no_strict_reco
     )
 
     result, finalization = orchestrator.resolve(query_frame, "request-empty-proposition-producer")
+    resolver_results = result.get("resolver_results", ())
 
     assert set(result) == RESOLUTION_RESULT_FIELDS
     assert set(finalization) == ACCOUNTING_FINALIZATION_FIELDS
+    assert empty.calls == 1
+    assert len(resolver_results) == 1
+    assert set(resolver_results[0]) == RESOLVER_RESULT_FIELDS
+    assert resolver_results[0].get("resolver", "") == "structured_graph"
+    assert resolver_results[0].get("state", ResolverState.FAILED) == ResolverState.COMPLETED
+    assert resolver_results[0].get("reason_code", "") == "structured_graph_miss"
     assert result.get("outcome", ResolutionOutcome.MISS) == ResolutionOutcome.MISS
     assert result.get("evidence_package_available", False) is False
     assert result.get("evidence_package", {}) == empty_evidence_package()

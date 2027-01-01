@@ -127,6 +127,8 @@ def test_patterns_are_capped_so_the_walk_depth_is_bounded() -> None:
         matcher.add_pattern(" ".join(["WORD"] * (MAX_PATTERN_WORDS + 1)), "too long")
     with pytest_raises(ValueError, match="that exceeds"):
         matcher.add_pattern("HELLO", "too long", that=" ".join(["WORD"] * (MAX_PATTERN_WORDS + 1)))
+    with pytest_raises(ValueError, match="topic exceeds"):
+        matcher.add_pattern("HELLO", "too long", topic=" ".join(["WORD"] * (MAX_PATTERN_WORDS + 1)))
 
     matcher.add_pattern(" ".join(["WORD"] * MAX_PATTERN_WORDS), "at the limit")
     assert matcher.match(" ".join(["word"] * MAX_PATTERN_WORDS))[0] == "at the limit"

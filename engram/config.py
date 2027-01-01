@@ -83,6 +83,16 @@ from engram.utilities import utility_config
 DEFAULT_CONFIG_PATH = os_path.join(os_path.dirname(os_path.dirname(os_path.abspath(__file__))), "config.yml")
 
 
+def is_finite_number(value: object) -> bool:
+    """Return whether ``value`` is a non-boolean int or float representable as a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math_isfinite(value)
+    except OverflowError:
+        return False
+
+
 def graph_config(
     host: str = DEFAULT_GRAPH_HOST,
     port: int = DEFAULT_GRAPH_PORT,
@@ -144,19 +154,9 @@ def graph_config(
         or not 1 <= vector_support_scan_limit <= MAX_GRAPH_VECTOR_SUPPORT_SCAN_LIMIT
     ):
         raise ValueError(f"graph vector_support_scan_limit must be an integer from 1 through {MAX_GRAPH_VECTOR_SUPPORT_SCAN_LIMIT}")
-    if (
-        not isinstance(vector_min_similarity, (int, float))
-        or isinstance(vector_min_similarity, bool)
-        or not math_isfinite(vector_min_similarity)
-        or not 0.0 <= vector_min_similarity <= 1.0
-    ):
+    if not is_finite_number(vector_min_similarity) or not 0.0 <= vector_min_similarity <= 1.0:
         raise ValueError("graph vector_min_similarity must be between 0 and 1")
-    if (
-        not isinstance(vector_weight, (int, float))
-        or isinstance(vector_weight, bool)
-        or not math_isfinite(vector_weight)
-        or not 0.0 <= vector_weight <= 1.0
-    ):
+    if not is_finite_number(vector_weight) or not 0.0 <= vector_weight <= 1.0:
         raise ValueError("graph vector_weight must be between 0 and 1")
 
     config = {
@@ -252,12 +252,7 @@ def semantic_config(
     ):
         if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= maximum:
             raise ValueError(f"semantic {name} must be an integer from 1 through {maximum}")
-    if (
-        not isinstance(min_similarity, (int, float))
-        or isinstance(min_similarity, bool)
-        or not math_isfinite(min_similarity)
-        or not 0.0 <= min_similarity <= 1.0
-    ):
+    if not is_finite_number(min_similarity) or not 0.0 <= min_similarity <= 1.0:
         raise ValueError("semantic min_similarity must be between 0 and 1")
     if enabled and (not model_path.strip() or not model_revision.strip() or not artifact_sha256):
         raise ValueError("enabled semantic retrieval requires model_path, model_revision, and artifact_sha256")
@@ -460,12 +455,7 @@ def http_config(
         raise ValueError("http host must be a loopback or private LAN unicast address")
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise ValueError("http port must be an integer from 1 through 65535")
-    if (
-        not isinstance(refresh_seconds, (int, float))
-        or isinstance(refresh_seconds, bool)
-        or not math_isfinite(refresh_seconds)
-        or refresh_seconds <= 0
-    ):
+    if not is_finite_number(refresh_seconds) or refresh_seconds <= 0:
         raise ValueError("http refresh_seconds must be a finite positive number")
     result: dict = {"enabled": enabled, "host": host, "port": port, "refresh_seconds": refresh_seconds}
     return result
@@ -485,7 +475,7 @@ SECTION_BUILDERS = (
 
 def require_finite_number(value: object, name: str) -> float:
     """Return a finite native int or float as a float; Booleans and other types are rejected."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math_isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not is_finite_number(value):
         raise ValueError(f"{name} must be a finite number")
     result = float(value)
     return result
@@ -615,12 +605,12 @@ def require_store_limits(capacity: object, max_sessions: object, session_ttl_sec
     if (
         isinstance(session_ttl_seconds, bool)
         or not isinstance(session_ttl_seconds, (int, float))
-        or not math_isfinite(session_ttl_seconds)
+        or not is_finite_number(session_ttl_seconds)
         or session_ttl_seconds <= 0
     ):
         raise ValueError("session_ttl_seconds must be a finite positive number")
     try:
-        timedelta(seconds=session_ttl_seconds)
+        timedelta(seconds=float(session_ttl_seconds))
     except OverflowError as err:
         raise ValueError("session_ttl_seconds exceeds the representable session interval") from err
     return True

@@ -157,14 +157,42 @@ class EngramHealth:
         """Drop a pending gRPC thread-wait record when submission fails or its future is cancelled before running."""
         if not token:
             return False
+        now = monotonic()
+        observed_at = datetime.now(UTC).isoformat()
         with self.lock:
             entry = self.thread_waits.pop(token, {})
-            if entry and rejected_submit and entry.get("counted_received", False):
+            if entry and rejected_submit:
                 operation = entry.get("operation", "")
-                self.requests["received"] = max(0, self.requests.get("received", 0) - 1)
-                row = self.requests.get("by_operation", {}).get(operation, {})
-                if row:
-                    row["received"] = max(0, row.get("received", 0) - 1)
+                total = max(0.0, now - entry.get("accepted", now))
+                self.requests["responses"] = self.requests.get("responses", 0) + 1
+                self.requests["last_response_at"] = observed_at
+                row = self.requests.get("by_operation", {}).setdefault(operation, operation_counts())
+                row["responses"] = row.get("responses", 0) + 1
+                outcomes = row.get("outcomes", {})
+                outcomes["SUBMIT_REJECTED"] = outcomes.get("SUBMIT_REJECTED", 0) + 1
+                kinds = self.errors.get("by_kind", {})
+                kinds["SUBMIT_REJECTED"] = kinds.get("SUBMIT_REJECTED", 0) + 1
+                self.errors["last"] = {"kind": "SUBMIT_REJECTED", "operation": operation, "observed_at": observed_at}
+                self.timing["total_seconds"] = self.timing.get("total_seconds", 0.0) + total
+                self.timing["terminal_count"] = self.timing.get("terminal_count", 0) + 1
+                self.timing["queue_only_seconds"] = self.timing.get("queue_only_seconds", 0.0) + total
+                self.timing["queue_only_count"] = self.timing.get("queue_only_count", 0) + 1
+                self.finished_count += 1
+                self.recent.append(
+                    {
+                        "operation": operation,
+                        "kind": "request",
+                        "outcome": "SUBMIT_REJECTED",
+                        "error_kind": "SUBMIT_REJECTED",
+                        "finished_at": observed_at,
+                        "queue_seconds": total,
+                        "executed": False,
+                        "execution_seconds": 0.0,
+                        "total_seconds": total,
+                        "ids": {},
+                    }
+                )
+                self.sample_locked(now, observed_at)
             removed = bool(entry)
         return removed
 

@@ -239,6 +239,7 @@ class Engram:
         # while deterministic benchmarks may provide the same narrow methods.
         self.internal_graph_client: object = ()
         self.graph_embedding_model: object = ()
+        self.vector_probe_attempted = False
         graph_config = self.config.get("graph", {})
         if graph_config.get("enabled", False):
             missing_connection_fields = sorted({"host", "port", "username"} - set(graph_config))
@@ -252,6 +253,8 @@ class Engram:
                 use_tls=graph_config.get("use_tls", False) is True,
                 ca_certificate=str(graph_config.get("ca_certificate", "") or ""),
             )
+            if hasattr(self.internal_graph_client, "on_reconnect"):
+                self.internal_graph_client.on_reconnect = self.refresh_vector_readiness
         # A failed constructor returns no owner that could close the client,
         # so every later failure releases it here before propagating.
         try:
@@ -329,7 +332,9 @@ class Engram:
             raise RuntimeError("vector recall requires graph access to be enabled")
         graph_ready = graph_enabled and self.graph_client_available()
         vector_ready = False
+        self.vector_probe_attempted = False
         if vector_enabled and graph_ready and self.graph_embedding_model:
+            self.vector_probe_attempted = True
             try:
                 vector_ready = self.warm_vector_recall()
             except (RuntimeError, ValueError) as err:
@@ -352,13 +357,38 @@ class Engram:
         }
         return result
 
+    def refresh_vector_readiness(self) -> bool:
+        """Probe optional vector recall readiness after graph recovery and publish its status."""
+        graph_settings = self.config.get("graph", {})
+        vector_enabled = bool(graph_settings.get("vector_enabled", False))
+        vector_ready = False
+        if vector_enabled and self.graph_client_available() and self.graph_embedding_model:
+            self.vector_probe_attempted = True
+            try:
+                vector_ready = self.warm_vector_recall()
+            except (RuntimeError, ValueError) as err:
+                logger.warning("Optional graph vector recall is unavailable (%s)", failure_origin(err))
+        with self.count_lock:
+            if "vector" in self.component_status:
+                self.component_status["vector"] = {"enabled": vector_enabled, "ready": vector_ready}
+        return vector_ready
+
     def component_status_snapshot(self) -> dict:
         """Return current readiness without contacting optional dependencies."""
-        result = {name: dict(value) for name, value in self.component_status.items()}
+        with self.count_lock:
+            result = {name: dict(value) for name, value in self.component_status.items()}
         graph = result.get("graph", {})
         graph["ready"] = bool(graph.get("enabled", False)) and self.graph_client_available()
         vector = result.get("vector", {})
         vector_was_ready = vector.get("ready", False)
+        if (
+            vector.get("enabled", False)
+            and graph.get("ready", False)
+            and self.graph_embedding_model
+            and not vector_was_ready
+            and not self.vector_probe_attempted
+        ):
+            vector_was_ready = self.refresh_vector_readiness()
         vector["ready"] = bool(
             vector.get("enabled", False) and graph.get("ready", False) and self.graph_embedding_model and vector_was_ready
         )

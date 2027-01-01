@@ -176,7 +176,23 @@ def run_benchmark(samples: int, corpus_size: int) -> dict:
     completed_plan = ResolverRegistry((BenchmarkResolver("completed"),)).plan(lexical_frame)
     failed_plan = ResolverRegistry((BenchmarkResolver("failed", fail=True),)).plan(lexical_frame)
     executor = ResolverExecutor(lambda: START_NS)
-    exact_result = exact_resolver.resolve(exact_frame, exact_budget)
+    expected_exact_id = exact_artifact.get("statement_id", "")
+
+    def exact_resolution() -> dict:
+        # Only a completed exact hit for the expected fixture artifact is a valid
+        # exact measurement; a miss or wrong hit is refused rather than timed.
+        outcome = exact_resolver.resolve(exact_frame, exact_budget)
+        candidates = outcome.get("candidates", ())
+        if (
+            outcome.get("state", ResolverState.FAILED) != ResolverState.COMPLETED
+            or len(candidates) != 1
+            or candidates[0].get("statement_id", "") != expected_exact_id
+        ):
+            state = outcome.get("state", ResolverState.FAILED)
+            raise ValueError(f"exact adapter did not return expected hit: {state.value} {outcome.get('reason_code', '')}")
+        return outcome
+
+    exact_result = exact_resolution()
 
     def sparse_resolution() -> dict:
         # Only a completed sparse retrieval with candidates is a sparse
@@ -189,7 +205,7 @@ def run_benchmark(samples: int, corpus_size: int) -> dict:
 
     measurements = {
         "frame_build": measure(lambda: builder.build(frame_request, scope, diagnostic_seed="benchmark"), samples),
-        "exact_adapter": measure(lambda: exact_resolver.resolve(exact_frame, exact_budget), samples),
+        "exact_adapter": measure(exact_resolution, samples),
         "sparse_adapter": measure(sparse_resolution, samples),
         "executor_completed": measure(lambda: executor.execute(lexical_frame, completed_plan), samples),
         "executor_failed": measure(lambda: executor.execute(lexical_frame, failed_plan), samples),

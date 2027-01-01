@@ -102,6 +102,9 @@ def test_vector_projection_preserves_fixed_index_and_raw_similarity() -> None:
 
     def execute(query: str, parameters=()) -> list[dict[str, object]]:
         # The projection read comes first; a short window is followed by the index reach read.
+        if "AS reached" in query:
+            reach_result: list[dict[str, object]] = [{"reached": 1}]
+            return reach_result
         captured.setdefault("query", query)
         captured.setdefault("parameters", parameters)
         result = [dict(SEMANTIC_PROPOSITION_ROW)]
@@ -248,27 +251,47 @@ def test_projection_boundary_rejects_excess_rows_and_untrusted_identifiers() -> 
 
 
 def test_transport_neutral_structured_projection_boundary_is_bounded(monkeypatch) -> None:
-    projection = proposition_projection_from_graph_row(
+    first_projection = proposition_projection_from_graph_row(
         dict(STRUCTURED_PROPOSITION_ROW), PropositionProjectionQuery.STRUCTURED_ENTITY
     )
+    second_row = dict(STRUCTURED_PROPOSITION_ROW)
+    second_row["proposition_id"] = "proposition:01J5M6Q9J9"
+    second_projection = proposition_projection_from_graph_row(second_row, PropositionProjectionQuery.STRUCTURED_ENTITY)
+    third_row = dict(STRUCTURED_PROPOSITION_ROW)
+    third_row["proposition_id"] = "proposition:01J5M6Q9JA"
+    third_projection = proposition_projection_from_graph_row(third_row, PropositionProjectionQuery.STRUCTURED_ENTITY)
+    calls = []
 
     def structured_proposition_projections(value, *, projection_id, limit=10, basis_window=UNCONSTRAINED_ASSERTION_BASIS):
         assert basis_window == UNCONSTRAINED_ASSERTION_BASIS
-        assert value == "Alan Turing"
         assert projection_id == PropositionProjectionQuery.STRUCTURED_ENTITY
-        assert limit == 1
-        result = [projection]
-        return result
+        calls.append((value, limit))
+        if value == "Alan Turing":
+            result = [first_projection, second_projection][:limit]
+            return result
+        if value == "Bletchley Park":
+            result = [third_projection][:limit]
+            return result
+        raise AssertionError(f"unexpected lookup after row budget was spent: {value}")
 
     engine = Engram()
     client = MemGraphConnection()
     monkeypatch.setattr(client, "structured_proposition_projections", structured_proposition_projections)
     engine.internal_graph_client = client
-    monkeypatch.setattr("engram.graph_recall.extract_entities", lambda internal_text: [{"text": "Alan Turing"}])
+    monkeypatch.setattr(
+        "engram.graph_recall.extract_entities",
+        lambda internal_text: [{"text": "Alan Turing"}, {"text": "Bletchley Park"}, {"text": "Cambridge"}],
+    )
 
-    result = engine.structured_proposition_projections("Who was Alan Turing?", row_limit=1)
+    result = engine.structured_proposition_projections("Where did Alan Turing work at Bletchley Park?", row_limit=3)
 
-    assert result == [projection]
+    assert calls == [("Alan Turing", 3), ("Bletchley Park", 1)]
+    assert result == [first_projection, second_projection, third_projection]
+
+    calls.clear()
+    single = engine.structured_proposition_projections("Who was Alan Turing?", row_limit=1)
+    assert calls == [("Alan Turing", 1)]
+    assert single == [first_projection]
     with pytest_raises(ValueError, match="0 through 1000"):
         engine.structured_proposition_projections("query", row_limit=1_001)
 

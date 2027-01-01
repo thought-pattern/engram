@@ -252,14 +252,23 @@ def record_resolution_feedback(
         lifecycle_status = LifecycleHandoffStatus.NOT_APPLICABLE
         if verdict == FeedbackOutcome.REJECTED_STALE:
             probe = core.engram.feedback_store.prepare(feedback_request_id, (observation,))
+            needs_invalidation = False
             if probe.get("replayed", False):
                 probe_receipt = mutation_receipt_to_dict(probe.get("receipt", {}))
                 probe_result = probe_receipt.get("result", False)
                 if not isinstance(probe_result, dict):
                     raise LifecycleError("feedback replay lifecycle result is malformed")
                 lifecycle_status = LifecycleHandoffStatus(probe_result.get("lifecycle_status", ""))
+                needs_invalidation = lifecycle_status in {
+                    LifecycleHandoffStatus.FAILED,
+                    LifecycleHandoffStatus.PENDING,
+                } and target.get("generation_available", False)
             elif target.get("generation_available", False):
                 lifecycle_status = LifecycleHandoffStatus.PENDING
+                needs_invalidation = True
+            else:
+                lifecycle_status = LifecycleHandoffStatus.PENDING
+            if needs_invalidation:
                 try:
                     core.response_mutations.invalidate_response(
                         statement_id,
@@ -276,9 +285,9 @@ def record_resolution_feedback(
                 except MutationCoordinationError as err:
                     LOGGER.error("stale-lifecycle handoff failed", exc_info=err)
                     lifecycle_status = LifecycleHandoffStatus.FAILED
-            else:
-                lifecycle_status = LifecycleHandoffStatus.PENDING
         result = core.apply_feedback(feedback_request_id, (observation,), lifecycle_status)
+        if verdict == FeedbackOutcome.REJECTED_STALE:
+            result["lifecycle_status"] = lifecycle_status.value
         result.update(
             {
                 "resolution_request_id": resolution_request_id,

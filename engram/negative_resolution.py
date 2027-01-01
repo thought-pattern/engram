@@ -260,9 +260,19 @@ class NegativeResolutionStore:
                 self.remove_record(entry[1])
                 self.internal_metrics["expiries"] = self.internal_metrics.get("expiries", 0) + 1
 
-    def invalidate_related(self, fingerprint: str, relationship: str) -> None:
-        """Remove every other record of this relationship (changed plan or policy state)."""
-        stale = [member for member in self.internal_relationships.get(relationship, {}) if member != fingerprint]
+    def invalidate_related(self, fingerprint: str, relationship: str, at: datetime | None = None) -> bool:
+        """Remove older or contemporaneous records of this relationship; return whether a newer one remains."""
+        stale = []
+        newer_present = False
+        for member in self.internal_relationships.get(relationship, {}):
+            if member == fingerprint:
+                continue
+            if at is not None:
+                record = self.internal_records.get(member, {})
+                if record and at < utc_datetime(record.get("created_at", "")):
+                    newer_present = True
+                    continue
+            stale.append(member)
         for member in stale:
             self.remove_record(member)
             self.internal_metrics["invalidations"] = self.internal_metrics.get("invalidations", 0) + 1
@@ -271,13 +281,15 @@ class NegativeResolutionStore:
         if len(self.internal_expiry_heap) > 2 * len(self.internal_records):
             self.internal_expiry_heap = [entry for entry in self.internal_expiry_heap if self.live_heap_entry(entry)]
             heapq_heapify(self.internal_expiry_heap)
+        return newer_present
 
     def lookup(self, key: dict, evaluation_time: str) -> dict:
         """Look up a negative resolution for ``key``; the read also maintains the store.
 
-        Records expired at ``evaluation_time`` are removed first, then every other record
-        for the same relationship is invalidated. A remaining exact record counts a hit,
-        increments its ``hit_count`` and is returned; otherwise the lookup is a miss.
+        Records expired at ``evaluation_time`` are removed first, then older or
+        contemporaneous records for the same relationship are invalidated. A
+        remaining exact record counts a hit, increments its ``hit_count`` and
+        is returned; otherwise the lookup is a miss.
         """
         try:
             validated_key = validate_negative_resolution_key(key)
@@ -289,7 +301,7 @@ class NegativeResolutionStore:
         with self.internal_lock:
             self.internal_metrics["lookups"] = self.internal_metrics.get("lookups", 0) + 1
             self.expire(at)
-            self.invalidate_related(fingerprint, relationship)
+            self.invalidate_related(fingerprint, relationship, at=at)
             if fingerprint not in self.internal_records:
                 self.internal_metrics["misses"] = self.internal_metrics.get("misses", 0) + 1
                 result = negative_lookup(False)
@@ -320,7 +332,7 @@ class NegativeResolutionStore:
         relationship = negative_resolution_key_relationship_fingerprint(validated_key)
         with self.internal_lock:
             self.expire(at)
-            self.invalidate_related(fingerprint, relationship)
+            newer_present = self.invalidate_related(fingerprint, relationship, at=at)
             if fingerprint in self.internal_records:
                 result = validate_negative_resolution(self.internal_records.get(fingerprint, {}))
                 return result
@@ -331,6 +343,9 @@ class NegativeResolutionStore:
                 created_at,
                 canonical_utc(expires_dt),
             )
+            if newer_present:
+                result = validate_negative_resolution(record)
+                return result
             self.internal_records[fingerprint] = record
             self.internal_record_relationships[fingerprint] = relationship
             self.internal_relationships.setdefault(relationship, {})[fingerprint] = True

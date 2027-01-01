@@ -280,7 +280,7 @@ shows:
 | Active work | Each call in progress with its elapsed time |
 | Tokens | "Engram makes no model calls" |
 | Errors | Failed calls by outcome, and the last one with its call and time |
-| Recent activity | Items waiting, items finished per second and tokens per second from five-second samples kept for ten minutes |
+| Recent activity | Items waiting, items finished per hour and tokens per second from five-second samples kept for ten minutes |
 | Recent outcomes | The latest 32 finished calls with outcome and run time |
 | Engram | State, healthy, memory only, active conversations, rollout default mode and namespace overrides |
 | Components | Each component's enabled and ready state, with its implementation, error or plugins |

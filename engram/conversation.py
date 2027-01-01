@@ -61,10 +61,17 @@ def session_view(session: dict) -> dict:
 def predicate_changes(before: dict, after: dict) -> dict:
     changes = {}
     for name in sorted(set(before) | set(after)):
+        before_present = name in before
+        after_present = name in after
         old_value = before.get(name, "")
         new_value = after.get(name, "")
-        if old_value != new_value:
-            changes[name] = {"before": old_value, "after": new_value}
+        if before_present != after_present or old_value != new_value:
+            changes[name] = {
+                "before": old_value,
+                "before_present": before_present,
+                "after": new_value,
+                "after_present": after_present,
+            }
     return changes
 
 
@@ -148,7 +155,7 @@ class ConversationRuntime:
         if self.human_id == DEFAULT_HUMAN_ID:
             engram.forget_human_facts(DEFAULT_HUMAN_ID)
 
-    def send(self, text: object) -> dict:
+    def send(self, text: object, *, allowed_owner_id: str = "") -> dict:
         """Submit exactly one message and return the complete observable turn."""
         if not isinstance(text, str) or not text.strip():
             raise InvalidRequestError("text must be one non-empty string")
@@ -184,6 +191,7 @@ class ConversationRuntime:
                     context_id=self.session_id,
                     human_id=self.human_id,
                     evaluation_time=canonical_utc(evaluation_clock),
+                    allowed_owner_id=allowed_owner_id,
                 )
             finally:
                 if random_token:

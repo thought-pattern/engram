@@ -743,31 +743,48 @@ def test_exact_key_index_follows_every_state_change_and_matches_a_full_scan() ->
             "generation": 2,
         }
     )
+    requests = (
+        shared,
+        "Question for stmt-1?",
+        "Question for stmt-1 changed?",
+        "Question for stmt-3?",
+        "Alias for stmt-1",
+        "Alias for stmt-2",
+        "Alias for stmt-3",
+        "Alias for stmt-4",
+    )
+    lookup_context = eligibility_context(**LOOKUP_CONTEXT_VALUES)
+
+    def verify_indexes() -> None:
+        rebuilt = ArtifactRepository(tuple(repository.snapshot().get("artifacts", {}).values()))
+        assert repository.internal_key_owners == rebuilt.internal_key_owners
+        assert repository.internal_dynamic_ids == rebuilt.internal_dynamic_ids
+        for request in requests:
+            key = scoped_retrieval_key_from_text(TENANT_A_SCOPE, request)
+            scanned = contextual_exact_lookup(repository.trusted_artifacts(), key, lookup_context, trusted_artifacts=True)
+            assert repository.exact_lookup(key, lookup_context) == scanned
+
     repository = ArtifactRepository((first, second, third))
+    verify_indexes()
     before_generation = repository.snapshot().get("state_generation", 0)
     assert before_generation == 1
     added = repository.candidate_with_artifact(fourth)
     repository.atomic_replace(added, before_generation)
+    verify_indexes()
     repository.atomic_replace(repository.candidate_with_artifacts((updated,)), before_generation + 1)
+    verify_indexes()
     removed = repository.candidate_without_artifact("stmt-3", 1, RepositoryRemovalReason.EXPLICIT_DELETE)
     repository.atomic_replace(removed, before_generation + 2)
+    verify_indexes()
     rolled_back_to = repository.snapshot()
     repository.atomic_replace(
         repository.candidate_without_artifact("stmt-2", 1, RepositoryRemovalReason.EXPLICIT_DELETE),
         rolled_back_to.get("state_generation", 0),
     )
+    verify_indexes()
     repository.restore_state(rolled_back_to)
+    verify_indexes()
 
-    rebuilt = ArtifactRepository(tuple(repository.snapshot().get("artifacts", {}).values()))
-    assert repository.internal_key_owners == rebuilt.internal_key_owners
-    assert repository.internal_dynamic_ids == rebuilt.internal_dynamic_ids
-    requests = (shared, "Question for stmt-1?", "Question for stmt-1 changed?", "Question for stmt-3?", "Alias for stmt-4")
-    for request in requests:
-        key = scoped_retrieval_key_from_text(TENANT_A_SCOPE, request)
-        scanned = contextual_exact_lookup(
-            repository.trusted_artifacts(), key, eligibility_context(**LOOKUP_CONTEXT_VALUES), trusted_artifacts=True
-        )
-        assert repository.exact_lookup(key, eligibility_context(**LOOKUP_CONTEXT_VALUES)) == scanned
     shared_key = scoped_retrieval_key_from_text(TENANT_A_SCOPE, shared)
-    shared_lookup = repository.exact_lookup(shared_key, eligibility_context(**LOOKUP_CONTEXT_VALUES)).get("lookup", {})
+    shared_lookup = repository.exact_lookup(shared_key, lookup_context).get("lookup", {})
     assert shared_lookup.get("outcome", ExactLookupOutcome.MISS) == ExactLookupOutcome.COLLISION

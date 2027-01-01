@@ -545,65 +545,80 @@ def test_proposition_evidence_distinguishes_unavailable_trust_from_measured_zero
 
 
 @pytest_mark.parametrize(
-    ("apply_invalid_change", "internal_message"),
+    ("apply_invalid_change", "internal_message", "cause_message"),
     [
-        (lambda record: proposition_evidence_record_with_changes(record, {"proposition_id": "x" * 257}), "256 UTF-8 bytes"),
-        (lambda record: proposition_evidence_record_with_changes(record, {"proposition_id": "proposition id"}), "whitespace"),
+        (lambda record: proposition_evidence_record_with_changes(record, {"proposition_id": "x" * 257}), "256 UTF-8 bytes", ""),
+        (lambda record: proposition_evidence_record_with_changes(record, {"proposition_id": "proposition id"}), "whitespace", ""),
         (
             lambda record: proposition_evidence_record_with_changes(record, {"selection_reasons": ("reason with spaces",)}),
             "whitespace",
+            "",
         ),
         (
             lambda record: proposition_evidence_record_with_changes(record, {"path": ("proposition:other",)}),
             "singleton proposition_id",
+            "",
         ),
-        (lambda record: proposition_evidence_record_with_changes(record, {"path": ()}), "singleton proposition_id"),
-        (lambda record: proposition_evidence_record_with_changes(record, {"selection_reasons": ()}), "1 through 16"),
-        (lambda record: proposition_evidence_record_with_changes(record, {"selection_reasons": ("z", "a")}), "unique and sorted"),
+        (lambda record: proposition_evidence_record_with_changes(record, {"path": ()}), "singleton proposition_id", ""),
+        (lambda record: proposition_evidence_record_with_changes(record, {"selection_reasons": ()}), "1 through 16", ""),
+        (
+            lambda record: proposition_evidence_record_with_changes(record, {"selection_reasons": ("z", "a")}),
+            "unique and sorted",
+            "",
+        ),
         (
             lambda record: proposition_evidence_record_with_changes(
                 record, {"selection_reasons": tuple(f"r{i:02d}" for i in range(17))}
             ),
             "1 through 16",
+            "",
         ),
-        (lambda record: proposition_evidence_record_with_changes(record, {"source_contributions": ()}), "1 through 8"),
+        (lambda record: proposition_evidence_record_with_changes(record, {"source_contributions": ()}), "1 through 8", ""),
         (
             lambda record: proposition_evidence_record_with_changes(record, {"source_contributions": ("semantic_proposition",)}),
             "must be present",
+            "",
         ),
         (
             lambda record: proposition_evidence_record_with_changes(
                 record,
-                {"validity": validate_proposition_validity_inputs({**record.get("validity", {}), "active": False})},
+                {"validity": {**record.get("validity", {}), "active": False}},
             ),
+            "Proposition evidence validity must be PropositionValidityInputs",
             "active conflicts with the disclosed invalidation boundary",
         ),
         (
             lambda record: proposition_evidence_record_with_changes(
                 record,
-                {"validity": validate_proposition_validity_inputs({**record.get("validity", {}), "system_current": False})},
+                {"validity": {**record.get("validity", {}), "system_current": False}},
             ),
+            "Proposition evidence validity must be PropositionValidityInputs",
             "system_current conflicts with the disclosed system interval",
         ),
         (
             lambda record: proposition_evidence_record_with_changes(
                 record,
-                {"validity": validate_proposition_validity_inputs({**record.get("validity", {}), "valid_time_current": False})},
+                {"validity": {**record.get("validity", {}), "valid_time_current": False}},
             ),
+            "Proposition evidence validity must be PropositionValidityInputs",
             "conflicts with the disclosed",
         ),
         (
             lambda record: proposition_evidence_record_with_changes(
                 record,
-                {"trust": proposition_trust_inputs(supplied_trust=0.5, supplied_trust_available=False)},
+                {"trust": {**record.get("trust", {}), "supplied_trust": 0.5, "supplied_trust_available": False}},
             ),
+            "Proposition evidence trust must be PropositionTrustInputs",
             "must be zero when unavailable",
         ),
     ],
 )
-def test_proposition_evidence_rejects_malformed_or_ambiguous_values(apply_invalid_change, internal_message) -> None:
-    with pytest_raises(InvalidRequestError, match=internal_message):
+def test_proposition_evidence_rejects_malformed_or_ambiguous_values(apply_invalid_change, internal_message, cause_message) -> None:
+    with pytest_raises(InvalidRequestError, match=internal_message) as caught:
         apply_invalid_change(proposition_evidence_record(**STRUCTURED_RECORD_VALUES))
+    if cause_message:
+        assert isinstance(caught.value.__cause__, InvalidRequestError)
+        assert cause_message in str(caught.value.__cause__)
 
 
 @pytest_mark.parametrize("field", ["raw_proposition", "passage", "proof", "credential", "cypher", "embedding", "properties"])

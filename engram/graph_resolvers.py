@@ -32,7 +32,7 @@ from engram.evidence import (
 )
 from engram.graph import proposition_projection_to_dict
 from engram.graph_composition_resolution import composition_not_applicable, internal_composition_result, with_prior_graph_rows
-from engram.graph_recall import strict_current_proposition_projection
+from engram.graph_recall import strict_current_proposition_projection, structured_proposition_projections
 from engram.relation import (
     RelationQuestion,
     object_type_match,
@@ -225,6 +225,7 @@ class StructuredGraphResolver:
         started: int,
         question: RelationQuestion,
         cooperative_check: object = (),
+        usage: object = (),
     ) -> tuple[dict, ...]:
         """Interpret and execute one canonical one-hop relation plan."""
         if not self.internal_engram.graph_client:
@@ -263,6 +264,8 @@ class StructuredGraphResolver:
 
         subject = resolve_canonical_subject(frame, entity_lookup, question=question, cooperative_check=check)
         predicate = resolve_canonical_predicate(frame, predicate_lookup, question=question, cooperative_check=check)
+        if isinstance(usage, dict):
+            usage["graph_rows"] = graph_rows
         subject_status = subject.get("status", CanonicalResolutionStatus.MISS)
         predicate_status = predicate.get("status", CanonicalResolutionStatus.MISS)
         statuses = (subject_status, predicate_status)
@@ -547,17 +550,29 @@ class StructuredGraphResolver:
                     budget,
                     {"max_graph_rows": max(0, budget.get("max_graph_rows", 0) - composition_rows)},
                 )
-            relation_result = self.internal_relation_result(frame, budget, started, question, cooperative_check)
+            relation_usage = {"graph_rows": 0}
+            relation_result = self.internal_relation_result(frame, budget, started, question, cooperative_check, relation_usage)
             if relation_result:
                 result = with_prior_graph_rows(relation_result[0], composition_rows)
                 return result
-            projections = self.internal_engram.structured_proposition_projections(
-                frame.get("resolved_text", ""),
-                row_limit=min(budget.get("max_graph_rows", 0) // 2, budget.get("max_evidence", 0)),
-                cooperative_check=cooperative_check,
-                max_working_memory_bytes=budget.get("max_working_memory_bytes", 0),
-                basis_window=assertion_basis_window(frame),
-            )
+            relation_rows = relation_usage.get("graph_rows", 0)
+            if relation_rows:
+                budget = resolver_budget_with_changes(
+                    budget,
+                    {"max_graph_rows": max(0, budget.get("max_graph_rows", 0) - relation_rows)},
+                )
+            discovery_usage = {"fetched_rows": 0}
+            discovery_fn = self.internal_engram.structured_proposition_projections
+            discovery_kwargs: dict = {
+                "row_limit": min(budget.get("max_graph_rows", 0) // 2, budget.get("max_evidence", 0)),
+                "cooperative_check": cooperative_check,
+                "max_working_memory_bytes": budget.get("max_working_memory_bytes", 0),
+                "basis_window": assertion_basis_window(frame),
+            }
+            if getattr(discovery_fn, "__func__", discovery_fn) is structured_proposition_projections:
+                discovery_kwargs["usage"] = discovery_usage
+            projections = discovery_fn(frame.get("resolved_text", ""), **discovery_kwargs)
+            discovery_rows = max(len(projections), discovery_usage.get("fetched_rows", 0))
         except WorkingMemoryExceededError:
             result = exhausted_result(self.name, ("working_memory_bytes",))
             return result
@@ -610,14 +625,14 @@ class StructuredGraphResolver:
             reason_code="structured_proposition_evidence" if records else "structured_graph_miss",
             proposition_evidence=tuple(records),
             diagnostics={
-                "discovery_rows": len(projections),
+                "discovery_rows": discovery_rows,
                 "revalidation_rows": revalidation_rows,
                 "exclusion_counts": exclusion_counts,
             },
             consumption=budget_consumption(
                 elapsed_ns=max(0, resolver_clock_ns(self.internal_clock_ns) - started),
                 resolvers=1,
-                graph_rows=composition_rows + len(projections) + revalidation_rows,
+                graph_rows=composition_rows + relation_rows + discovery_rows + revalidation_rows,
                 evidence=len(records),
                 evidence_bytes=evidence_bytes,
                 output_bytes=evidence_bytes,

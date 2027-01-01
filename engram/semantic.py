@@ -89,10 +89,14 @@ def normalize_embedding(value: object, dimension: int) -> tuple[float, ...]:
         if not math_isfinite(number):
             raise InvalidRequestError("semantic model returned a non-finite embedding")
         numbers.append(number)
-    norm = math_sqrt(sum(item * item for item in numbers))
-    if not math_isfinite(norm) or norm <= 0.0:
+    peak = max((abs(item) for item in numbers), default=0.0)
+    if not math_isfinite(peak) or peak <= 0.0:
         raise InvalidRequestError("semantic model returned a zero embedding")
-    result = tuple(item / norm for item in numbers)
+    scaled = [item / peak for item in numbers]
+    scaled_norm = math_sqrt(sum(item * item for item in scaled))
+    if not math_isfinite(scaled_norm) or scaled_norm <= 0.0:
+        raise InvalidRequestError("semantic model returned a zero embedding")
+    result = tuple(item / scaled_norm for item in scaled)
     return result
 
 

@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from pytest import mark as pytest_mark, raises as pytest_raises
 
 from engram.constants_evidence import PropositionEligibilityReason
-from engram.constants_graph import PropositionProjectionQuery
+from engram.constants_graph import UNCONSTRAINED_ASSERTION_BASIS, PropositionProjectionQuery
 from engram.constants_relation import TemporalAxis, TemporalQueryOperator
 from engram.core import Engram
 from engram.errors import InvalidRequestError
@@ -238,21 +238,45 @@ def test_historical_evidence_reports_request_match_without_marking_the_propositi
     current_system_history = validate_proposition_projection({**system_history, **BY_ID_REVALIDATION_FIELDS})
     evaluator = PropositionEligibilityEvaluator()
 
+    valid_calls: list[tuple[str, dict]] = []
+
+    def read_valid_history(proposition_id: str, basis_window: dict) -> tuple[dict, ...]:
+        valid_calls.append((proposition_id, dict(basis_window)))
+        result = (current_valid_history,)
+        return result
+
     valid_frame = QueryFrameBuilder(Engram(), fixed_monotonic_ns, evaluation_clock).build(
         "What was the status in 2024?", DEFAULT_SCOPE
     )
-    valid_decision = evaluator.revalidate(
-        valid_history, valid_frame, lambda internal_proposition_id, internal_basis_window: (current_valid_history,)
-    )
+    valid_decision = evaluator.revalidate(valid_history, valid_frame, read_valid_history)
     valid_inputs = proposition_validity_inputs_from_eligibility(valid_decision, valid_frame)
+
+    system_calls: list[tuple[str, dict]] = []
+
+    def read_system_history(proposition_id: str, basis_window: dict) -> tuple[dict, ...]:
+        system_calls.append((proposition_id, dict(basis_window)))
+        result = (current_system_history,)
+        return result
 
     system_frame = QueryFrameBuilder(Engram(), fixed_monotonic_ns, evaluation_clock).build(
         "What was the status as known on 2024-06-01?", DEFAULT_SCOPE
     )
-    system_decision = evaluator.revalidate(
-        system_history, system_frame, lambda internal_proposition_id, internal_basis_window: (current_system_history,)
-    )
+    system_decision = evaluator.revalidate(system_history, system_frame, read_system_history)
     system_inputs = proposition_validity_inputs_from_eligibility(system_decision, system_frame)
+
+    assert valid_calls == [
+        (
+            "proposition:account-status",
+            {
+                "basis_start": "2024-01-01T00:00:00Z",
+                "basis_start_available": True,
+                "basis_end": "2025-01-01T00:00:00Z",
+                "basis_end_available": True,
+                "basis_end_inclusive": False,
+            },
+        )
+    ]
+    assert system_calls == [("proposition:account-status", dict(UNCONSTRAINED_ASSERTION_BASIS))]
 
     for field in ("valid_time_current", "active", "system_current", "valid_time_match", "valid_time_match_available"):
         assert field in valid_inputs

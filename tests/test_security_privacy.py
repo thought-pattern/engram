@@ -208,8 +208,12 @@ def test_database_failures_stay_out_of_user_results_and_are_logged(caplog) -> No
     assert "RuntimeError" in caplog.text
     assert {"outcome", "resolver_results"} <= resolved.keys()
     assert resolved.get("outcome", ResolutionOutcome.MISS) == ResolutionOutcome.MISS
+    resolver_results = resolved.get("resolver_results", ())
+    assert resolver_results
+    returned_resolvers = {item.get("resolver", "") for item in resolver_results}
+    assert {"structured_graph", "exact"} <= returned_resolvers
     # A resolver result without a state reads as FAILED, so it still fails the check.
-    assert all(item.get("state", ResolverState.FAILED) != ResolverState.FAILED for item in resolved.get("resolver_results", ()))
+    assert all(item.get("state", ResolverState.FAILED) != ResolverState.FAILED for item in resolver_results)
     assert "response" in turn
     assert turn.get("response", "") == ""
     core.close()

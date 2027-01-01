@@ -409,7 +409,7 @@ def test_sparse_budget_charges_request_structures_so_large_stores_still_match() 
     assert result.get("working_memory_bytes", 0) <= 1_000_000
 
 
-def test_disabled_sparse_retrieval_derives_no_artifact_state() -> None:
+def test_disabled_sparse_retrieval_derives_no_artifact_state(monkeypatch) -> None:
     first = validate_cached_response_artifact(
         {
             **SPARSE_ARTIFACT_FIELDS,
@@ -421,9 +421,20 @@ def test_disabled_sparse_retrieval_derives_no_artifact_state() -> None:
     )
     engine = Engram(config=engram_config(sparse=sparse_config(enabled=False)))
     engine.response_repository = ArtifactRepository((first,))
+    derived = []
+    original = sparse_module.sparse_document_from_validated_artifact
+
+    def observe(artifact_value: dict, include_response_text: bool) -> dict:
+        derived.append(artifact_value.get("statement_id", ""))
+        result = original(artifact_value, include_response_text)
+        return result
+
+    monkeypatch.setattr(sparse_module, "sparse_document_from_validated_artifact", observe)
 
     result = search(engine, "first request")
 
     assert "complete" in result
     assert result.get("complete", False) is False
     assert result.get("reason", "") == "sparse_unavailable"
+    assert derived == []
+    assert engine.sparse_index.internal_entries == {}

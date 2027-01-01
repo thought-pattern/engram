@@ -602,7 +602,7 @@ def test_deadline_does_not_proposition_to_roll_back_started_core_work() -> None:
         assert inspected.get("latest_turn", {}).get("response", "") == "Hello!"
 
 
-def test_graceful_shutdown_drains_an_in_flight_rpc() -> None:
+def test_graceful_shutdown_drains_an_in_flight_rpc(monkeypatch) -> None:
     core = GrpcCore()
     entered = threading_Event()
     release = threading_Event()
@@ -622,9 +622,37 @@ def test_graceful_shutdown_drains_an_in_flight_rpc() -> None:
     chat_future = stub.Chat.future(engram_pb2.ChatRequest(human_id="Alice", text="hello"), timeout=5)
     assert entered.wait(timeout=5)
 
+    draining = threading_Event()
+    observed_stop_events: list = []
+    original_internal_stop = server.internal_server.stop
+
+    class WaitingStopEvent(threading_Event):
+        """Stop-event wrapper that signals as soon as server.stop() enters wait()."""
+
+        def __init__(self, wrapped) -> None:
+            super().__init__()
+            self.wrapped = wrapped
+
+        def wait(self, timeout=None) -> bool:
+            draining.set()
+            result = self.wrapped.wait(timeout)
+            return result
+
+    def observed_stop(grace):
+        stop_event = original_internal_stop(grace)
+        observed_stop_events.append(stop_event)
+        result = WaitingStopEvent(stop_event)
+        return result
+
+    monkeypatch.setattr(server.internal_server, "stop", observed_stop)
+
     with ThreadPoolExecutor(max_workers=1) as executor:
         stop_future = executor.submit(server.stop)
+        assert draining.wait(timeout=5)
+        assert server.shutdown_started is True
+        assert observed_stop_events and not observed_stop_events[0].is_set()
         assert stop_future.done() is False
+        assert chat_future.done() is False
         release.set()
         assert as_dict(chat_future.result(timeout=5)).get("response", "") == "Hello!"
         assert stop_future.result(timeout=5) is True

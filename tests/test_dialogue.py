@@ -634,9 +634,8 @@ def test_exact_question_keeps_its_sentence_when_the_previous_reply_matches() -> 
     second = pipeline.chat(engram, "What is the plan?", human_id="Robin")
 
     assert second.get("pattern", "") == "WHAT IS THE PLAN"
-    assert "response" in first
-    assert "response" in second
-    assert second.get("response", "") == first.get("response", "")
+    assert first.get("response", "") == "The plan paragraph."
+    assert second.get("response", "") == "The plan paragraph."
 
 
 def test_distinct_wildcard_fills_are_not_replaced_by_a_topic_line() -> None:

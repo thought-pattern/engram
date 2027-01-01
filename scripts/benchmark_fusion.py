@@ -155,10 +155,13 @@ def measure_fusion(samples: int) -> dict:
         peak_decision = fusion.decide(frame, peak_values)
         _, peak_bytes = memory_scope.read()
     reinforced_latency = measure(lambda: fusion.decide(frame, reinforced), samples)
+    peak_report = peak_decision.get("report", {})
+    peak_completed = isinstance(peak_report, dict) and peak_report.get("budget_exhausted", "") == ""
     gates = {
-        "thousand_candidates_peak_under_64_mib": peak_bytes < 67_108_864,
+        "thousand_candidates_peak_under_64_mib": peak_completed and peak_bytes < 67_108_864,
         "thousand_candidates_estimate_within_frame_budget": (
-            peak_decision.get("working_memory_bytes", 0) <= frame.get("budget", {}).get("max_working_memory_bytes", 0)
+            peak_completed
+            and peak_decision.get("working_memory_bytes", 0) <= frame.get("budget", {}).get("max_working_memory_bytes", 0)
         ),
         "acceptance_scenarios_correct": all(value.get("outcome", "") == value.get("expected", "") for value in acceptance),
     }

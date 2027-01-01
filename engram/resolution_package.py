@@ -220,6 +220,10 @@ def evidence_package_from_dict(value: object) -> dict:
     if len(records) > MAX_EVIDENCE_PACKAGE_RECORDS:
         raise InvalidRequestError(f"evidence package records exceeds the limit of {MAX_EVIDENCE_PACKAGE_RECORDS}")
     raw_reasons = require_list(data.get("truncation_reasons", []), "evidence package truncation_reasons")
+    if len(raw_reasons) > MAX_EVIDENCE_PACKAGE_TRUNCATION_REASONS:
+        raise InvalidRequestError(
+            f"evidence package truncation_reasons exceeds the limit of {MAX_EVIDENCE_PACKAGE_TRUNCATION_REASONS}"
+        )
     reasons = []
     for reason_value in raw_reasons:
         try:

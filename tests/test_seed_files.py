@@ -82,8 +82,14 @@ def test_missing_malformed_and_pairless_seeds_fail_before_statements_exist(tmp_p
             Engram(config=engram_config(conversation=conversation_config(seed_files=[str(path)])))
 
 
-def test_duplicate_pattern_names_both_files_and_stores_nothing(tmp_path):
-    first = write_seed(tmp_path / "a.json", [{"pattern": "HELLO", "response": "Hi from the first file."}])
+def test_duplicate_pattern_names_both_files_and_stores_nothing(tmp_path, monkeypatch):
+    first = write_seed(
+        tmp_path / "a.json",
+        [
+            {"pattern": "UNIQUE FIRST", "response": "Only in the first file."},
+            {"pattern": "HELLO", "response": "Hi from the first file."},
+        ],
+    )
     second = write_seed(tmp_path / "b.json", [{"pattern": "HELLO", "response": "Hi from the second file."}])
 
     with pytest_raises(ValueError, match="HELLO") as caught:
@@ -91,8 +97,26 @@ def test_duplicate_pattern_names_both_files_and_stores_nothing(tmp_path):
     message = str(caught.value)
     assert first in message
     assert second in message
+
+    store_calls = []
+    load_calls = []
+    original_store = Engram.store
+    original_load = Engram.load_static_data
+
+    def record_store(self, *args, **kwargs):
+        store_calls.append((args, kwargs))
+        return original_store(self, *args, **kwargs)
+
+    def record_load(self, pairs):
+        load_calls.append(pairs)
+        return original_load(self, pairs)
+
+    monkeypatch.setattr(Engram, "store", record_store)
+    monkeypatch.setattr(Engram, "load_static_data", record_load)
     with pytest_raises(ValueError, match="HELLO"):
         Engram(config=engram_config(conversation=conversation_config(seed_files=[first, second])))
+    assert store_calls == []
+    assert load_calls == []
 
 
 def test_duplicate_check_compares_normalized_match_paths(tmp_path):

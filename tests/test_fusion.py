@@ -767,26 +767,32 @@ def test_policy_reasons_are_closed_content_free_identifiers() -> None:
 
 @pytest_mark.parametrize("shortlist_size", [1, 2, 8])
 @pytest_mark.parametrize(
-    "scores",
-    [(0.60,), (0.99, 0.93, 0.60)],
-    ids=["one-weak-candidate", "close-leaders"],
+    ("candidate_scores", "expected_baseline_order", "expected_reordered_order"),
+    [
+        (((0.60, 0.60),), ("s0",), ("s0",)),
+        (((0.99, 0.99), (0.93, 0.93), (0.60, 0.60)), ("s0", "s1", "s2"), ("s0", "s1", "s2")),
+        (((0.90, 0.60), (0.58, 0.90), (0.50, 0.50)), ("s0", "s1", "s2"), ("s1", "s0", "s2")),
+    ],
+    ids=["one-weak-candidate", "close-leaders", "reranked-order-flip"],
 )
-def test_reranker_reorders_but_does_not_change_the_answer_policy(shortlist_size, scores) -> None:
+def test_reranker_reorders_but_does_not_change_the_answer_policy(
+    shortlist_size, candidate_scores, expected_baseline_order, expected_reordered_order
+) -> None:
     candidates = tuple(
         validate_candidate(value)
-        for index, score in enumerate(scores)
+        for index, (sparse_score, semantic_score) in enumerate(candidate_scores)
         for value in (
             {
                 **SUPPORTED_LEXICAL,
                 "candidate_id": f"candidate:sparse:s{index}",
                 "statement_id": f"s{index}",
-                "features": feature_set(values={"sparse_score": score}),
+                "features": feature_set(values={"sparse_score": sparse_score}),
             },
             {
                 **SUPPORTED_SEMANTIC,
                 "candidate_id": f"candidate:support_semantic:s{index}",
                 "statement_id": f"s{index}",
-                "features": feature_set(values={"semantic_score": score, "support_coverage": 1.0}),
+                "features": feature_set(values={"semantic_score": semantic_score, "support_coverage": 1.0}),
                 "evidence": (evidence_reference(f"proposition:s{index}", "support_semantic", EvidenceKind.SUPPORT, SCOPE),),
             },
         )
@@ -799,7 +805,12 @@ def test_reranker_reorders_but_does_not_change_the_answer_policy(shortlist_size,
 
     reranked = CandidateFusionEngine(authority=permissive_candidate_authority, reranker=reranker).decide(selected_frame, candidates)
 
+    baseline_order = tuple(item.get("statement_id", "") for item in baseline.get("response_candidates", ()))
+    reranked_order = tuple(item.get("statement_id", "") for item in reranked.get("response_candidates", ()))
+    expected_order = expected_baseline_order if shortlist_size == 1 else expected_reordered_order
     assert reranked.get("report", {}).get("reranker", {}).get("applied", False) is True
+    assert baseline_order == expected_baseline_order
+    assert reranked_order == expected_order
     assert baseline.get("outcome", ResolutionOutcome.MISS) == ResolutionOutcome.EVIDENCE
     assert reranked.get("outcome", ResolutionOutcome.MISS) == baseline.get("outcome", ResolutionOutcome.MISS)
     assert "confidence" in reranked

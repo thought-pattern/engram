@@ -31,6 +31,7 @@ from engram.identity import (
     retrieval_representation,
     retrieval_representation_bindings,
     scope_key,
+    trusted_scoped_retrieval_key_signature,
 )
 from engram.mutations import (
     artifact_generation_change,
@@ -247,7 +248,11 @@ class AcceptedResponseService:
             named = ", ".join(collision_owner_ids)
             raise ConflictError(f"retrieval key collision with existing statement IDs: {named}")
 
-        plan = self.internal_coordinator.repository.plan_admission(artifact, self.internal_admission_policy)
+        plan = self.internal_coordinator.repository.plan_admission(
+            artifact,
+            self.internal_admission_policy,
+            protected_ids=collision_owner_ids if replaces_owners else (),
+        )
         admission_outcome = plan.get("outcome", AdmissionOutcome.REJECTED_CAPACITY)
         evicted_statement_ids = plan.get("evicted_statement_ids", ())
         repository_candidate = plan.get("candidate", {})
@@ -261,13 +266,11 @@ class AcceptedResponseService:
                 if admission_outcome == AdmissionOutcome.ADMITTED_WITH_EVICTION
                 else MutationResultCode.CREATED
             )
-            # A held answer the admission evicts is already gone; every other one is superseded in this mutation.
             superseded = tuple(
                 self.superseded_by_learned(
                     current_artifacts.get(statement_id, {}), artifact.get("statement_id", ""), request_id, created_at
                 )
                 for statement_id in collision_owner_ids
-                if statement_id not in evicted_statement_ids
             )
             if superseded:
                 repository_candidate = repository_state_with_artifact_updates(repository_candidate, superseded)
@@ -306,6 +309,184 @@ class AcceptedResponseService:
             result_code=result_code,
             affected_generations=affected_generations,
             result=result,
+            completion_state=ReceiptCompletionState.COMPLETED,
+            created_at=created_at,
+        )
+        candidate = self.internal_coordinator.build_candidate(
+            repository_candidate,
+            mutation_receipt_value,
+        )
+        execution = self.internal_coordinator.execute(candidate)
+        result = response_mutation_result_from_execution(execution)
+        return result
+
+    def retired_by_learned(self, current: dict, request_id: str, occurred_at: str, detail: str) -> dict:
+        """`current` as RETIRED during an atomic replacement learn, one generation on."""
+        require_lifecycle_transition(
+            current.get("lifecycle", LifecycleState.RETIRED),
+            LifecycleState.RETIRED,
+            LifecycleOperation.RETIRE,
+        )
+        updated = cached_response_artifact_to_dict(current)
+        updated["generation"] = current.get("generation", 0) + 1
+        updated["lifecycle"] = LifecycleState.RETIRED.value
+        updated_metadata = mapping_copy(updated.get("metadata", {}), "metadata")
+        updated_metadata[LIFECYCLE_AUDIT_KEY] = {
+            "operation": MutationOperation.RETIRE_RESPONSE.value,
+            "reason": LifecycleMutationReason.ADMINISTRATIVE.value,
+            "caller_id": "LearnResponse",
+            "request_id": request_id,
+            "occurred_at": occurred_at,
+            "detail": detail or "replaced by a newer learned response",
+        }
+        updated["metadata"] = updated_metadata
+        retired = cached_response_artifact_from_dict(updated)
+        return retired
+
+    def build_learned_artifact(
+        self,
+        request: str,
+        response: str,
+        entry_request_id: str,
+        provenance: dict,
+        scope: dict,
+        metadata: dict,
+    ) -> dict:
+        """Build and validate one DYNAMIC ACTIVE learned-response artifact off-live."""
+        support_records = metadata.get("support", [])
+        if not isinstance(support_records, list) or not all(isinstance(record, dict) for record in support_records):
+            raise InvalidRequestError("learn response metadata support must be an array of objects")
+        try:
+            support_references = tuple(validate_support_reference(record) for record in support_records)
+        except ValueError as err:
+            raise InvalidRequestError(str(err)) from err
+        raw_artifact = {
+            "statement_id": f"response_{uuid5(NAMESPACE_URL, f'engram:LearnResponse:{entry_request_id}').hex}",
+            "generation": 1,
+            "response": response,
+            "query_identity": extract_standalone_identity(request, scope),
+            "retrieval": retrieval_representation(request),
+            "tier": Tier.DYNAMIC,
+            "lifecycle": LifecycleState.ACTIVE,
+            "scope": scope,
+            "support_references": support_references,
+            "valid_from": "",
+            "valid_from_available": False,
+            "valid_until": "",
+            "valid_until_available": False,
+            "superseded_by": "",
+            "provenance": provenance,
+            "statistics": INITIAL_ARTIFACT_STATISTICS,
+            "metadata": dict(metadata),
+        }
+        artifact = validate_cached_response_artifact(raw_artifact)
+        artifact = validate_base_response_artifact(artifact)
+        return artifact
+
+    def commit_batch_locked(
+        self,
+        artifacts: tuple[dict, ...],
+        request_id: str,
+        payload_signature: str,
+        created_at: str,
+        *,
+        retire_statement_ids: tuple[str, ...] = (),
+        retire_reason: str = "",
+    ) -> dict:
+        """Admit or refuse one complete learned-response batch atomically without partial eviction."""
+        current = self.internal_coordinator.repository.trusted_state()
+        current_artifacts = current.get("artifacts", {})
+        seen_keys: set[tuple] = set()
+        superseded_by_map: dict[str, str] = {}
+        for artifact in artifacts:
+            statement_id = artifact.get("statement_id", "")
+            if statement_id in current_artifacts:
+                raise ConflictError(f"artifact statement_id already exists: {statement_id}")
+            bindings = retrieval_representation_bindings(artifact.get("retrieval", {}), artifact.get("scope", {}))
+            entry_keys = {trusted_scoped_retrieval_key_signature(binding.get("key", {})) for binding in bindings}
+            if seen_keys & entry_keys:
+                raise ConflictError("batch learned responses collide on a retrieval key")
+            seen_keys.update(entry_keys)
+            for owner_id in response_collision_owner_ids(artifact, self.internal_coordinator):
+                superseded_by_map.setdefault(owner_id, statement_id)
+
+        collision_owner_ids = tuple(sorted(superseded_by_map))
+        plan = self.internal_coordinator.repository.plan_batch_admission(
+            artifacts,
+            self.internal_admission_policy,
+            protected_ids=collision_owner_ids,
+        )
+        admission_outcome = plan.get("outcome", AdmissionOutcome.REJECTED_CAPACITY)
+        evicted_statement_ids = plan.get("evicted_statement_ids", ())
+        repository_candidate = plan.get("candidate", {})
+        superseded: tuple[dict, ...] = ()
+        retired: tuple[dict, ...] = ()
+        if admission_outcome == AdmissionOutcome.REJECTED_CAPACITY:
+            result_code = MutationResultCode.REJECTED_CAPACITY
+            affected_generations: tuple[dict, ...] = ()
+        else:
+            result_code = (
+                MutationResultCode.CREATED_WITH_EVICTION
+                if admission_outcome == AdmissionOutcome.ADMITTED_WITH_EVICTION
+                else MutationResultCode.CREATED
+            )
+            superseded = tuple(
+                self.superseded_by_learned(
+                    current_artifacts.get(owner_id, {}),
+                    superseded_by_map.get(owner_id, ""),
+                    request_id,
+                    created_at,
+                )
+                for owner_id in collision_owner_ids
+            )
+            evicted_set = set(evicted_statement_ids)
+            retired_list = []
+            seen_retire: set[str] = set()
+            for retire_id in retire_statement_ids:
+                if retire_id in seen_retire or retire_id in superseded_by_map or retire_id in evicted_set:
+                    continue
+                seen_retire.add(retire_id)
+                existing = current_artifacts.get(retire_id, {})
+                if not existing or existing.get("lifecycle", LifecycleState.RETIRED) != LifecycleState.ACTIVE:
+                    continue
+                retired_list.append(self.retired_by_learned(existing, request_id, created_at, retire_reason))
+            retired = tuple(retired_list)
+            updates = (*superseded, *retired)
+            if updates:
+                repository_candidate = repository_state_with_artifact_updates(repository_candidate, updates)
+            removed = tuple(
+                artifact_generation_change(
+                    statement_id,
+                    current_artifacts.get(statement_id, {}).get("generation", 0),
+                    0,
+                )
+                for statement_id in evicted_statement_ids
+            )
+            updated_changes = tuple(
+                artifact_generation_change(item.get("statement_id", ""), item.get("generation", 0) - 1, item.get("generation", 0))
+                for item in updates
+            )
+            added = tuple(
+                artifact_generation_change(artifact.get("statement_id", ""), 0, artifact.get("generation", 0))
+                for artifact in artifacts
+            )
+            affected_generations = normalize_artifact_generation_changes((*removed, *updated_changes, *added))
+        result_payload = {
+            "statement_ids": [artifact.get("statement_id", "") for artifact in artifacts],
+            "generations": [artifact.get("generation", 0) for artifact in artifacts],
+            "admission_outcome": admission_outcome.value,
+            "evicted_statement_ids": list(evicted_statement_ids),
+            "superseded_statement_ids": [item.get("statement_id", "") for item in superseded],
+            "retired_statement_ids": [item.get("statement_id", "") for item in retired],
+        }
+        mutation_receipt_value = mutation_receipt(
+            sequence=self.internal_coordinator.next_receipt_sequence,
+            request_id=request_id,
+            operation=MutationOperation.COMMIT_RESPONSE,
+            payload_signature=payload_signature,
+            result_code=result_code,
+            affected_generations=affected_generations,
+            result=result_payload,
             completion_state=ReceiptCompletionState.COMPLETED,
             created_at=created_at,
         )
@@ -361,37 +542,100 @@ class AcceptedResponseService:
                 raise ConflictError(f"request_id is already associated with a different learned response: {request_id}")
             accepted_at = self.receipt_time()
             scope = scope_key(namespace=namespace, context_fingerprint=context_fingerprint)
-            support_records = metadata.get("support", [])
-            if not isinstance(support_records, list) or not all(isinstance(record, dict) for record in support_records):
-                raise InvalidRequestError("learn response metadata support must be an array of objects")
-            try:
-                support_references = tuple(validate_support_reference(record) for record in support_records)
-            except ValueError as err:
-                raise InvalidRequestError(str(err)) from err
-            raw_artifact = {
-                "statement_id": f"response_{uuid5(NAMESPACE_URL, f'engram:LearnResponse:{request_id}').hex}",
-                "generation": 1,
-                "response": response,
-                "query_identity": extract_standalone_identity(request, scope),
-                "retrieval": retrieval_representation(request),
-                "tier": Tier.DYNAMIC,
-                "lifecycle": LifecycleState.ACTIVE,
-                "scope": scope,
-                "support_references": support_references,
-                "valid_from": "",
-                "valid_from_available": False,
-                "valid_until": "",
-                "valid_until_available": False,
-                "superseded_by": "",
-                "provenance": validate_artifact_provenance(
-                    {"source_label": source_label, "caller_id": caller_id, "accepted_at": accepted_at}
-                ),
-                "statistics": INITIAL_ARTIFACT_STATISTICS,
-                "metadata": dict(metadata),
-            }
-            artifact = validate_cached_response_artifact(raw_artifact)
-            artifact = validate_base_response_artifact(artifact)
+            provenance = validate_artifact_provenance(
+                {"source_label": source_label, "caller_id": caller_id, "accepted_at": accepted_at}
+            )
+            artifact = self.build_learned_artifact(request, response, request_id, provenance, scope, metadata)
             result = self.commit_new_locked(artifact, request_id, payload_signature, accepted_at, replaces_owners=True)
+            return result
+
+    def learn_responses(
+        self,
+        entries: tuple[dict, ...],
+        request_id: str,
+        caller_id: str,
+        namespace: str,
+        context_fingerprint: str,
+        source_label: str,
+        *,
+        retire_statement_ids: tuple[str, ...] = (),
+        retire_reason: str = "",
+    ) -> dict:
+        """Atomically admit one multi-artifact learned response, superseding collisions and retiring old parts."""
+        if not isinstance(entries, tuple) or not entries:
+            raise InvalidRequestError("learn response entries must be a non-empty tuple")
+        normalized_entries = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise InvalidRequestError("each learn response entry must be an object")
+            entry_metadata = entry.get("metadata", {})
+            if not isinstance(entry_metadata, dict):
+                raise InvalidRequestError("learn response metadata must be an object")
+            normalized_entries.append(
+                {
+                    "request": entry.get("request", ""),
+                    "response": entry.get("response", ""),
+                    "request_id": entry.get("request_id", ""),
+                    "metadata": dict(entry_metadata),
+                }
+            )
+        if not isinstance(retire_statement_ids, tuple) or not all(isinstance(item, str) and item for item in retire_statement_ids):
+            raise InvalidRequestError("retire_statement_ids must be a tuple of non-empty strings")
+        normalized_reason = require_text(
+            retire_reason,
+            "lifecycle audit_detail",
+            MAX_LIFECYCLE_AUDIT_DETAIL_BYTES,
+            allow_empty=True,
+        )
+        payload_signature = canonical_payload_signature(
+            {
+                "operation": MutationOperation.COMMIT_RESPONSE.value,
+                "entries": normalized_entries,
+                "caller_id": caller_id,
+                "namespace": namespace,
+                "context_fingerprint": context_fingerprint,
+                "source_label": source_label,
+            }
+        )
+        with self.internal_coordinator.mutation():
+            lookup = self.internal_lookup(request_id, MutationOperation.COMMIT_RESPONSE, payload_signature)
+            outcome = lookup.get("outcome", ReceiptLookupOutcome.NEW)
+            if outcome == ReceiptLookupOutcome.REPLAY:
+                result = response_mutation_result(
+                    receipt=receipt_lookup_receipt(lookup),
+                    replayed=True,
+                )
+                return result
+            if outcome == ReceiptLookupOutcome.IN_PROGRESS:
+                raise ConflictError(f"mutation request is already in progress: {request_id}")
+            if outcome == ReceiptLookupOutcome.EXPIRED:
+                raise ConflictError(f"mutation request result expired and cannot be reapplied safely: {request_id}")
+            if outcome == ReceiptLookupOutcome.CONFLICT:
+                raise ConflictError(f"request_id is already associated with a different learned response: {request_id}")
+            accepted_at = self.receipt_time()
+            scope = scope_key(namespace=namespace, context_fingerprint=context_fingerprint)
+            provenance = validate_artifact_provenance(
+                {"source_label": source_label, "caller_id": caller_id, "accepted_at": accepted_at}
+            )
+            artifacts = tuple(
+                self.build_learned_artifact(
+                    item.get("request", ""),
+                    item.get("response", ""),
+                    item.get("request_id", ""),
+                    provenance,
+                    scope,
+                    item.get("metadata", {}),
+                )
+                for item in normalized_entries
+            )
+            result = self.commit_batch_locked(
+                artifacts,
+                request_id,
+                payload_signature,
+                accepted_at,
+                retire_statement_ids=retire_statement_ids,
+                retire_reason=normalized_reason,
+            )
             return result
 
     def record_response_queries(
@@ -474,7 +718,8 @@ class AcceptedResponseService:
             updated = cached_response_artifact_to_dict(current)
             updated["generation"] = current_generation + 1
             statistics = mapping_copy(updated.get("statistics", {}), "statistics")
-            statistics["hit_count"] = current.get("statistics", {}).get("hit_count", 0) + 1
+            new_hit_count = current.get("statistics", {}).get("hit_count", 0) + 1
+            statistics["hit_count"] = new_hit_count
             statistics["last_hit"] = recorded_at
             statistics["last_hit_available"] = True
             updated["statistics"] = statistics
@@ -488,7 +733,7 @@ class AcceptedResponseService:
                 payload_signature=payload_signature,
                 result_code=MutationResultCode.HIT_RECORDED,
                 affected_generations=(change,),
-                result={"statement_id": normalized_id, "recorded_at": recorded_at},
+                result={"statement_id": normalized_id, "hit_count": new_hit_count, "recorded_at": recorded_at},
                 completion_state=ReceiptCompletionState.COMPLETED,
                 created_at=recorded_at,
             )
@@ -810,7 +1055,11 @@ class AcceptedResponseService:
                 named = ", ".join(sorted(conflicting_owners))
                 raise ConflictError(f"replacement retrieval key collision with existing statement IDs: {named}")
 
-            plan = self.internal_coordinator.repository.plan_admission(replacement, self.internal_admission_policy)
+            plan = self.internal_coordinator.repository.plan_admission(
+                replacement,
+                self.internal_admission_policy,
+                protected_ids=(normalized_statement_id,),
+            )
             admission_outcome = plan.get("outcome", AdmissionOutcome.REJECTED_CAPACITY)
             evicted_statement_ids = plan.get("evicted_statement_ids", ())
             lineage_evicted = normalized_statement_id in evicted_statement_ids

@@ -94,14 +94,40 @@ def test_page_serves_the_status_snapshot_and_counts_calls_without_conversation_c
     described = status.get("health", {})
     assert steady(described) == steady(after)
     assert described.get("incarnation", "") == before.get("incarnation", "-") and after.get("active_conversations", 0) == 1
+    for field in ("requests", "timing", "active_work", "recent_outcomes", "history", "errors"):
+        assert field in described
+        assert field in after
+    # gRPC observes the snapshot while GetStatus is still in flight; HTTP observes it once GetStatus has returned.
+    described_by_call = described.get("requests", {}).get("by_operation", {})
+    assert described_by_call.get("StartConversation", {}).get("outcomes", {}) == {"OK": 1}
+    assert described_by_call.get("Chat", {}).get("outcomes", {}) == {"OK": 1, "NOT_FOUND": 1}
+    assert described_by_call.get("GetStatus", {}).get("received", 0) == 1
+    assert described_by_call.get("GetStatus", {}).get("responses", 0) == 0
+    assert described.get("requests", {}).get("received", 0) == before.get("requests", {}).get("received", 0) + 4
+    assert described.get("requests", {}).get("responses", 0) == before.get("requests", {}).get("responses", 0) + 3
+    assert described.get("timing", {}).get("terminal_count", 0) == 3
+    assert described.get("timing", {}).get("execution_count", 0) == 3
+    assert [item.get("operation", "") for item in described.get("active_work", [])] == ["GetStatus"]
+    assert described.get("errors", {}) == after.get("errors", {})
+    assert [item.get("operation", "") for item in described.get("recent_outcomes", [])] == [
+        "Chat",
+        "Chat",
+        "StartConversation",
+    ]
+    assert len(described.get("history", [])) >= 1
     by_call = after.get("requests", {}).get("by_operation", {})
     assert by_call.get("StartConversation", {}).get("outcomes", {}) == {"OK": 1}
     assert by_call.get("Chat", {}).get("outcomes", {}) == {"OK": 1, "NOT_FOUND": 1}
     assert by_call.get("GetStatus", {}).get("outcomes", {}) == {"OK": 1}
     assert after.get("requests", {}).get("received", 0) == before.get("requests", {}).get("received", 0) + 4
+    assert after.get("requests", {}).get("responses", 0) == before.get("requests", {}).get("responses", 0) + 4
+    assert after.get("timing", {}).get("terminal_count", 0) == 4
+    assert after.get("timing", {}).get("execution_count", 0) == 4
+    assert after.get("active_work", []) == []
     assert after.get("errors", {}).get("by_kind", {}) == {"NOT_FOUND": 1}
     assert after.get("errors", {}).get("last", {}).get("operation", "") == "Chat"
     assert [item.get("operation", "") for item in after.get("recent_outcomes", [])][:2] == ["GetStatus", "Chat"]
+    assert len(after.get("history", [])) >= len(described.get("history", []))
     assert after.get("usage", {"calls": 1}) == {} and after.get("http", {}).get("available", False) is True
     for content in (b"Dorothea", b"Bartholomew", b"marmalade", b"Go on."):
         assert content not in raw

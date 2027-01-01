@@ -160,12 +160,12 @@ def candidate(
         raise InvalidRequestError("candidate features must be a FeatureSet") from err
     if not isinstance(evidence, tuple):
         raise InvalidRequestError("candidate evidence must be a tuple of EvidenceReference values")
+    if len(evidence) > MAX_RESOLUTION_VALUES:
+        raise InvalidRequestError(f"candidate evidence exceeds the limit of {MAX_RESOLUTION_VALUES}")
     try:
         validated_evidence = tuple(validate_evidence_reference(item) for item in evidence)
     except InvalidRequestError as err:
         raise InvalidRequestError("candidate evidence must be a tuple of EvidenceReference values") from err
-    if len(validated_evidence) > MAX_RESOLUTION_VALUES:
-        raise InvalidRequestError(f"candidate evidence exceeds the limit of {MAX_RESOLUTION_VALUES}")
     try:
         validated_scope = validate_scope_key(scope)
     except IdentityValidationError as err:
@@ -284,6 +284,8 @@ def candidate_from_dict(value: object) -> dict:
     except ValueError as err:
         raise InvalidRequestError("candidate source or lifecycle is unsupported") from err
     evidence = require_list(data.get("evidence", []), "candidate evidence")
+    if len(evidence) > MAX_RESOLUTION_VALUES:
+        raise InvalidRequestError(f"candidate evidence exceeds the limit of {MAX_RESOLUTION_VALUES}")
     result = candidate(
         candidate_id=data.get("candidate_id", ""),
         statement_id=data.get("statement_id", ""),

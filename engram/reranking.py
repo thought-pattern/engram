@@ -11,7 +11,9 @@ from engram.errors import InvalidRequestError, ResolutionCancelledError
 
 def unit(value: object, name: str) -> float:
     """Return a reranker feature value that is a finite number from 0.0 to 1.0, or raise."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math_isfinite(float(value)):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise InvalidRequestError(f"reranker {name} must be a finite number")
+    if isinstance(value, float) and not math_isfinite(value):
         raise InvalidRequestError(f"reranker {name} must be a finite number")
     if not 0.0 <= value <= 1.0:
         raise InvalidRequestError(f"reranker {name} must be between 0 and 1")

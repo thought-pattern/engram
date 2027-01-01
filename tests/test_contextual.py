@@ -228,6 +228,17 @@ def test_topic_change_and_session_expiration_remove_follow_up_context() -> None:
     assert topic_frame.get("inheritance", ()) == ()
     assert "operator" in topic_identity
     assert topic_identity.get("operator", QueryOperator.UNKNOWN) == QueryOperator.UNKNOWN
+
+    # Establish fresh inheritable context, then expire the session and verify a follow-up inherits nothing.
+    core.resolve_request(
+        "When was Ada Lovelace born?",
+        "expiry-1",
+        human_id="Sarah",
+        configured_resolvers=("exact",),
+    )
+    carried_before_expiry = core.engram.sessions.get("Sarah", {}).get("previous_query_frame", {})
+    assert carried_before_expiry.get("subjects", ())[0].get("surface", "") == "Ada Lovelace"
+    assert carried_before_expiry.get("relation", {}).get("surface", "") == "born"
     with core.engram.session_lock:
         expiring_session = sessions.get_session(core.engram, "Sarah", create_if_missing=False)
         assert "last_active" in expiring_session
@@ -235,6 +246,14 @@ def test_topic_change_and_session_expiration_remove_follow_up_context() -> None:
         expiring_session["last_active"] = last_active - timedelta(days=1)
     assert sessions.expire_sessions(core.engram, last_active, timedelta(hours=1)) == 1
     assert "Sarah" not in core.engram.sessions
+
+    core.resolve_request("And where?", "expiry-2", human_id="Sarah", configured_resolvers=("exact",))
+    expired_follow_up = core.resolution_requests.get("expiry-2", {}).get("frame", {})
+    expired_carried = core.engram.sessions.get("Sarah", {}).get("previous_query_frame", {})
+    assert "inheritance" in expired_follow_up
+    assert expired_follow_up.get("inheritance", ()) == ()
+    assert expired_carried.get("subjects", ()) == ()
+    assert expired_carried.get("relation", {}).get("surface", "") == ""
 
 
 def test_caller_topic_predicate_is_retained_in_contextual_frames() -> None:

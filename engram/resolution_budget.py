@@ -370,6 +370,8 @@ class BudgetLedger:
         except InvalidRequestError as err:
             raise InvalidRequestError("ledger consumption must be a BudgetConsumption") from err
         with self.internal_lock:
+            prior_exhausted = self.totals.get("exhausted_dimensions", ())
+            exhausted = set(prior_exhausted).union(validated_consumption.get("exhausted_dimensions", ()))
             values = {}
             for name in (
                 "elapsed_ns",
@@ -383,9 +385,12 @@ class BudgetLedger:
                 "diagnostic_bytes",
                 "working_memory_bytes",
             ):
-                values[name] = self.totals.get(name, 0) + validated_consumption.get(name, 0)
-            prior_exhausted = self.totals.get("exhausted_dimensions", ())
-            exhausted = set(prior_exhausted).union(validated_consumption.get("exhausted_dimensions", ()))
+                total = self.totals.get(name, 0) + validated_consumption.get(name, 0)
+                if total > MAX_RESOURCE_COUNTER:
+                    values[name] = MAX_RESOURCE_COUNTER
+                    exhausted.add(name)
+                else:
+                    values[name] = total
             limits = {
                 "resolvers": self.internal_budget.get("max_resolvers", 0),
                 "candidates": self.internal_budget.get("max_candidates", 0),

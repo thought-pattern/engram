@@ -52,8 +52,8 @@ def substitute_word(match: Match, subs: dict[str, str]) -> str:
     replacement = subs.get(lower_core, "")
     if core.isupper():
         replacement = replacement.upper()
-    elif core[0].isupper():
-        replacement = replacement.capitalize()
+    elif core[0].isupper() and replacement:
+        replacement = replacement[0].upper() + replacement[1:]
     substituted = prefix + replacement + suffix
     return substituted
 

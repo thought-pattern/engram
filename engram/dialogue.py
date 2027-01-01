@@ -253,13 +253,18 @@ def clean_topic(value: str) -> str:
         if leading_word and leading_word not in DIALOGUE_TOPIC_LEADING_MODIFIERS and leading_word not in ARTICLES:
             break
         words.pop(0)
-    lowered = tuple(word.lower() for word in words)
-    for phrase in DIALOGUE_TOPIC_TRAILING_PHRASES:
-        if len(lowered) >= len(phrase) and lowered[-len(phrase) :] == phrase:
-            words = words[: -len(phrase)]
-            break
-    while words and words[-1].lower() in DIALOGUE_TOPIC_TRAILERS:
-        words.pop()
+    changed = True
+    while changed and words:
+        changed = False
+        while words and words[-1].lower() in DIALOGUE_TOPIC_TRAILERS:
+            words.pop()
+            changed = True
+        lowered = tuple(word.lower() for word in words)
+        for phrase in DIALOGUE_TOPIC_TRAILING_PHRASES:
+            if len(lowered) >= len(phrase) and lowered[-len(phrase) :] == phrase:
+                words = words[: -len(phrase)]
+                changed = True
+                break
     if not words or len(words) > MAX_DIALOGUE_TOPIC_WORDS:
         result = ""
         return result

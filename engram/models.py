@@ -119,7 +119,7 @@ def session(
         "previous_response": "",  # Bot's most recent response (for that-matching and query expansion)
         "created_at": created_at,
         "last_active": created_at,
-        "metadata": dict(metadata or ()),
+        "metadata": deepcopy(dict(metadata or ())),
         "predicates": {},
         "active_topic": "",
         "entities": [],

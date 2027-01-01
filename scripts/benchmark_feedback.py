@@ -93,6 +93,7 @@ def ingest_benchmark_verdicts(store: FeedbackStore, record_count: int, prefix: s
 
 
 def run_benchmark(samples: int, memory_records: int, scale_records: int) -> dict:
+    """Measure feedback ingestion, lookup, round-trip serialization, and negative resolution."""
     store = FeedbackStore()
     ingestion = []
     for index in range(samples):
@@ -136,7 +137,7 @@ def run_benchmark(samples: int, memory_records: int, scale_records: int) -> dict
     encoded = feedback_state_to_dict(state)
     round_trip = []
     for _ in range(samples):
-        _, elapsed = internal_time(lambda: feedback_state_from_dict(encoded))
+        _, elapsed = internal_time(lambda: feedback_state_from_dict(feedback_state_to_dict(state)))
         round_trip.append(elapsed)
 
     scale_store = FeedbackStore()
@@ -161,7 +162,7 @@ def run_benchmark(samples: int, memory_records: int, scale_records: int) -> dict
     scale_prepare_ms = (time_perf_counter_ns() - scale_started_ns) / 1_000_000
     scale_state = scale_probe.get("after", {})
     scale_encoded = feedback_state_to_dict(scale_state)
-    _, scale_round_trip_ms = internal_time(lambda: feedback_state_from_dict(scale_encoded))
+    _, scale_round_trip_ms = internal_time(lambda: feedback_state_from_dict(feedback_state_to_dict(scale_state)))
 
     ordinary_engine = Engram()
     ordinary = EngramCore(ordinary_engine, clock=lambda: NOW)

@@ -31,24 +31,25 @@ TEMPORAL_QUERY_FIELDS = {
 
 
 @pytest_mark.parametrize(
-    ("input_text", "operator", "start", "end"),
+    ("input_text", "operator", "start", "end", "expected_source"),
     [
-        ("Who owns Atlas currently?", TemporalQueryOperator.CURRENT, "", ""),
-        ("Who owns Atlas now?", TemporalQueryOperator.NOW, "", ""),
-        ("Who owned Atlas as of 2024?", TemporalQueryOperator.AS_OF, "2024-12-31T23:59:59.999999Z", ""),
-        ("Who owned Atlas in 2024?", TemporalQueryOperator.IN_YEAR, "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z"),
-        ("Who owned Atlas before 2024?", TemporalQueryOperator.BEFORE, "", "2024-01-01T00:00:00Z"),
-        ("Who owned Atlas after 2024?", TemporalQueryOperator.AFTER, "2025-01-01T00:00:00Z", ""),
+        ("Who owns Atlas currently?", TemporalQueryOperator.CURRENT, "", "", "currently"),
+        ("Who owns Atlas now?", TemporalQueryOperator.NOW, "", "", "now"),
+        ("Who owned Atlas as of 2024?", TemporalQueryOperator.AS_OF, "2024-12-31T23:59:59.999999Z", "", "as of 2024"),
+        ("Who owned Atlas in 2024?", TemporalQueryOperator.IN_YEAR, "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z", "in 2024"),
+        ("Who owned Atlas before 2024?", TemporalQueryOperator.BEFORE, "", "2024-01-01T00:00:00Z", "before 2024"),
+        ("Who owned Atlas after 2024?", TemporalQueryOperator.AFTER, "2025-01-01T00:00:00Z", "", "after 2024"),
         (
             "Who owned Atlas between 2023 and 2024?",
             TemporalQueryOperator.BETWEEN,
             "2023-01-01T00:00:00Z",
             "2025-01-01T00:00:00Z",
+            "between 2023 and 2024",
         ),
-        ("Who was the latest Atlas owner?", TemporalQueryOperator.LATEST, "", ""),
+        ("Who was the latest Atlas owner?", TemporalQueryOperator.LATEST, "", "", "latest"),
     ],
 )
-def test_parser_represents_each_temporal_operator_with_normalized_bounds(input_text, operator, start, end) -> None:
+def test_parser_represents_each_temporal_operator_with_normalized_bounds(input_text, operator, start, end, expected_source) -> None:
     result = parse_temporal_query(input_text)
 
     assert result.keys() >= TEMPORAL_QUERY_FIELDS
@@ -60,7 +61,7 @@ def test_parser_represents_each_temporal_operator_with_normalized_bounds(input_t
     assert result.get("end_available", False) is bool(end)
     assert result.get("resolved", False) is True
     assert result.get("confidence", 0.0) == 1.0
-    assert result.get("source_text", "") in input_text
+    assert result.get("source_text", "") == expected_source
 
 
 def test_parser_distinguishes_system_observation_time_from_valid_time() -> None:

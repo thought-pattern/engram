@@ -286,18 +286,43 @@ SPARSE_TERM_WORKING_BYTES = 128
 SPARSE_POPULATION_REFERENCE_BYTES = 64
 
 
-def sparse_document_parts(artifact: dict, include_response_text: bool) -> dict:
+def sparse_document_parts(artifact: dict, include_response_text: bool, *, max_postings: int = -1) -> dict:
     """Derive the document, token counts, and per-term postings of one validated artifact."""
     document = sparse_document_from_validated_artifact(artifact, include_response_text)
     statement_id = document.get("statement_id", "")
-    frequencies = document_term_frequencies(document)
     token_fields = document.get("tokens", {})
     if not isinstance(token_fields, dict):
         raise InvalidRequestError("sparse document tokens must be an object")
     term_fields: dict[str, dict[str, int]] = {}
-    for field_name, counter in frequencies.items():
-        for term, frequency in counter.items():
-            term_fields.setdefault(term, {})[field_name] = frequency
+
+    def add_term(term: str, field_name: str) -> bool:
+        if term not in term_fields:
+            if 0 <= max_postings <= len(term_fields):
+                return False
+            term_fields[term] = {field_name: 1}
+            return True
+        counts = term_fields[term]
+        counts[field_name] = counts.get(field_name, 0) + 1
+        return True
+
+    for field_name in SPARSE_FIELD_NAMES:
+        for token in token_fields.get(field_name, ()):
+            if not add_term(f"t:{token}", field_name):
+                return {"statement_id": statement_id, "budget_exceeded": True, "posting_count": len(term_fields) + 1}
+            if field_name in {"canonical", "aliases"} and len(token) >= 6:
+                for prefix in prefixes(token):
+                    if not add_term(f"p:{prefix}", field_name):
+                        return {"statement_id": statement_id, "budget_exceeded": True, "posting_count": len(term_fields) + 1}
+        if field_name == "technical_identifiers":
+            for identifier in document.get("technical_identifiers", ()):
+                if not add_term(f"x:{identifier}", field_name):
+                    return {"statement_id": statement_id, "budget_exceeded": True, "posting_count": len(term_fields) + 1}
+                for prefix in prefixes(identifier):
+                    if not add_term(f"p:{prefix}", field_name):
+                        return {"statement_id": statement_id, "budget_exceeded": True, "posting_count": len(term_fields) + 1}
+                for ngram in character_ngrams(identifier):
+                    if not add_term(f"g:{ngram}", field_name):
+                        return {"statement_id": statement_id, "budget_exceeded": True, "posting_count": len(term_fields) + 1}
     result = {
         "statement_id": statement_id,
         "document": document,
@@ -491,14 +516,12 @@ def index_sparse_artifacts(
             continue
         if artifact.get("scope", {}) != validated_scope:
             continue
-        parts = sparse_document_parts(artifact, include_response_text)
-        statement_id = parts.get("statement_id", "")
-        postings = parts.get("postings", {})
+        statement_id = artifact.get("statement_id", "")
         if statement_id in documents:
             raise InvalidRequestError(f"duplicate sparse statement_id: {statement_id}")
-        increment = SPARSE_DOCUMENT_REFERENCE_BYTES + SPARSE_POSTING_REFERENCE_BYTES * len(postings)
-        if working_memory_bytes + increment > max_working_memory_bytes:
-            reported_memory = min(working_memory_bytes, max_working_memory_bytes)
+        available_for_postings = max_working_memory_bytes - working_memory_bytes - SPARSE_DOCUMENT_REFERENCE_BYTES
+        if available_for_postings < 0:
+            reported_memory = min(working_memory_bytes + SPARSE_DOCUMENT_REFERENCE_BYTES, max_working_memory_bytes)
             result = {
                 "complete": False,
                 "reason": "working_memory_budget",
@@ -507,6 +530,25 @@ def index_sparse_artifacts(
                 "state": {},
             }
             return result
+        max_postings = available_for_postings // SPARSE_POSTING_REFERENCE_BYTES
+        parts = sparse_document_parts(artifact, include_response_text, max_postings=max_postings)
+        if parts.get("budget_exceeded", False):
+            attempted = (
+                working_memory_bytes
+                + SPARSE_DOCUMENT_REFERENCE_BYTES
+                + parts.get("posting_count", 0) * SPARSE_POSTING_REFERENCE_BYTES
+            )
+            reported_memory = min(attempted, max_working_memory_bytes)
+            result = {
+                "complete": False,
+                "reason": "working_memory_budget",
+                "working_memory_bytes": reported_memory,
+                "state_working_memory_bytes": 0,
+                "state": {},
+            }
+            return result
+        postings = parts.get("postings", {})
+        increment = SPARSE_DOCUMENT_REFERENCE_BYTES + SPARSE_POSTING_REFERENCE_BYTES * len(postings)
         working_memory_bytes += increment
         documents[statement_id] = parts.get("document", {})
         token_lengths = parts.get("token_lengths", {})
@@ -772,9 +814,10 @@ def search_sparse_working_set(
     exact_identifier_item_count = 0
     for identifier in query_identifiers:
         statement_ids = set()
-        for posting in state.get("postings", {}).get(f"x:{identifier}", {}).values():
-            posting_visits += 1
-            if posting_visits > max_posting_visits:
+        identifier_postings = state.get("postings", {}).get(f"x:{identifier}", {})
+        posting_iter = iter(identifier_postings.values())
+        for _ in range(len(identifier_postings)):
+            if posting_visits >= max_posting_visits:
                 result = {
                     "matches": (),
                     "complete": False,
@@ -784,6 +827,8 @@ def search_sparse_working_set(
                     "working_memory_bytes": 256 + len(descriptors) * SPARSE_DESCRIPTOR_WORKING_BYTES,
                 }
                 return result
+            posting = next(posting_iter)
+            posting_visits += 1
             if documents.get(posting[0], {}).get("scope", {}) != validated_scope or (
                 isinstance(allowed_statement_ids, set) and posting[0] not in allowed_statement_ids
             ):
@@ -898,9 +943,10 @@ def search_sparse_working_set(
             if 0 < state.get("document_frequencies", {}).get(term, 0) <= rare_limit
         )[:4]
         for _, term in anchor_terms:
-            for posting in state.get("postings", {}).get(term, {}).values():
-                posting_visits += 1
-                if posting_visits > max_posting_visits:
+            term_postings = state.get("postings", {}).get(term, {})
+            posting_iter = iter(term_postings.values())
+            for _ in range(len(term_postings)):
+                if posting_visits >= max_posting_visits:
                     result = {
                         "matches": (),
                         "complete": False,
@@ -912,6 +958,8 @@ def search_sparse_working_set(
                         + len(candidate_pool) * SPARSE_IDENTIFIER_WORKING_BYTES,
                     }
                     return result
+                posting = next(posting_iter)
+                posting_visits += 1
                 statement_id = posting[0]
                 if (
                     documents.get(statement_id, {}).get("scope", {}) != validated_scope
@@ -958,15 +1006,13 @@ def search_sparse_working_set(
         # when that examines fewer slots than the term's posting map. Every
         # examined slot, matching or not, is one visit, so the allowance bounds
         # the work actually done.
-        if candidates and len(candidates) < len(postings):
-            examined = (postings.get(statement_id, ()) for statement_id in candidates)
-        else:
-            examined = postings.values()
+        use_candidate_lookup = bool(candidates) and len(candidates) < len(postings)
+        slot_count = len(candidates) if use_candidate_lookup else len(postings)
+        posting_iter = iter(()) if use_candidate_lookup else iter(postings.values())
         document_frequency = state.get("document_frequencies", {}).get(term, 0)
         inverse_frequency = math_log(1.0 + (document_count - document_frequency + 0.5) / (document_frequency + 0.5))
-        for posting in examined:
-            posting_visits += 1
-            if posting_visits > max_posting_visits:
+        for slot_index in range(slot_count):
+            if posting_visits >= max_posting_visits:
                 result = {
                     "matches": (),
                     "complete": False,
@@ -976,6 +1022,8 @@ def search_sparse_working_set(
                     "working_memory_bytes": working_memory,
                 }
                 return result
+            posting = postings.get(candidates[slot_index], ()) if use_candidate_lookup else next(posting_iter)
+            posting_visits += 1
             if not posting or (candidates and posting[0] not in candidate_pool):
                 continue
             statement_id = posting[0]
@@ -1193,15 +1241,14 @@ def search_sparse_artifacts(
     state = construction.get("state", {})
     if not isinstance(state, dict):
         raise InvalidRequestError("sparse construction state must be an object")
-    allowed_ids = (
-        {
-            (art if trusted_artifacts else validate_cached_response_artifact(art)).get("statement_id", "")
-            for art in artifacts
-            if artifact_filter(art)
-        }
-        if callable(artifact_filter)
-        else ()
-    )
+    allowed_ids: object = ()
+    if callable(artifact_filter):
+        selected_ids: set[str] = set()
+        for art in artifacts:
+            validated_art = art if trusted_artifacts else validate_cached_response_artifact(art)
+            if artifact_filter(validated_art):
+                selected_ids.add(validated_art.get("statement_id", ""))
+        allowed_ids = selected_ids
     result = search_sparse_working_set(
         state,
         text,

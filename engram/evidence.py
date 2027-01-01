@@ -690,13 +690,15 @@ class PropositionEligibilityEvaluator:
           REVALIDATION_IDENTITY_CONFLICT, marked revalidated;
         - otherwise the current projection is evaluated, and the decision is marked revalidated.
         """
+        discovered = validate_proposition_projection(discovered)
+        frame = frame if trusted_frame else validate_query_frame(frame)
         if not callable(current_proposition_projection):
             result = proposition_eligibility_decision(discovered, False, PropositionEligibilityReason.REVALIDATION_UNAVAILABLE)
             return result
-        discovered = validate_proposition_projection(discovered)
+        basis_window = assertion_basis_window(frame)
         # Only a failed or malformed read is unavailable evidence; cancellation and programming errors propagate.
         try:
-            current = current_proposition_projection(discovered.get("proposition_id", ""), assertion_basis_window(frame))
+            current = current_proposition_projection(discovered.get("proposition_id", ""), basis_window)
         except (RuntimeError, ValueError) as err:
             logger.warning("Proposition revalidation read failed (%s)", failure_origin(err))
             result = proposition_eligibility_decision(discovered, False, PropositionEligibilityReason.REVALIDATION_UNAVAILABLE)
@@ -733,7 +735,7 @@ class PropositionEligibilityEvaluator:
         if semantic_projection_values(discovered) != semantic_projection_values(projection):
             result = proposition_eligibility_decision(projection, False, conflict, revalidated=True)
             return result
-        decision = self.evaluate(projection, frame, trusted_frame=trusted_frame)
+        decision = self.evaluate(projection, frame, trusted_frame=True)
         result = proposition_eligibility_decision_with_changes(decision, {"revalidated": True})
         return result
 

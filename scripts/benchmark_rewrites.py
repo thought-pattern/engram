@@ -40,6 +40,7 @@ def internal_load(path: Path) -> dict:
 
 
 def benchmark(corpus_path: Path, repeats: int = 100) -> dict:
+    """Evaluate the rewrite promotion corpus and measure rewrite latency."""
     if repeats < 30:
         raise ValueError("rewrite benchmark requires at least 30 repeats")
     corpus = internal_load(corpus_path)
@@ -81,23 +82,18 @@ def benchmark(corpus_path: Path, repeats: int = 100) -> dict:
         rewritten_key = scoped_retrieval_key_from_text(selected_scope, final_text)
         expected_signature = trusted_scoped_retrieval_key_signature(expected_key)
         actual_signature = trusted_scoped_retrieval_key_signature(rewritten_key)
+        seen_targets = final_owners.setdefault(actual_signature, set())
+        if seen_targets and expected_signature not in seen_targets:
+            semantic_collisions += 1
+        seen_targets.add(expected_signature)
         should_rewrite = case.get("should_rewrite", False) is True
         if should_rewrite:
             positive += 1
             category_counts[str(case.get("category", ""))] += 1
             baseline_hits += baseline_key == expected_key
             rewritten_hits += rewritten_key == expected_key
-            seen_targets = final_owners.setdefault(actual_signature, set())
-            if seen_targets and expected_signature not in seen_targets:
-                semantic_collisions += 1
-            seen_targets.add(expected_signature)
-        else:
-            seen_targets = final_owners.setdefault(actual_signature, set())
-            if seen_targets and expected_signature not in seen_targets:
-                semantic_collisions += 1
-            seen_targets.add(expected_signature)
-            if rewritten_key != baseline_key:
-                false_direct_answers += 1
+        elif rewritten_key != baseline_key:
+            false_direct_answers += 1
         results.append(
             {
                 "case_id": case_id,
@@ -128,7 +124,7 @@ def benchmark(corpus_path: Path, repeats: int = 100) -> dict:
     baseline_recall = baseline_hits / positive
     rewritten_recall = rewritten_hits / positive
     recall_gain = rewritten_recall - baseline_recall
-    collision_rate = semantic_collisions / positive
+    collision_rate = semantic_collisions / len(cases)
     false_rate = false_direct_answers / negatives
     missing_gates = sorted(GATE_FIELDS - set(gates))
     missing_metadata = sorted(CORPUS_METADATA_FIELDS - set(corpus))

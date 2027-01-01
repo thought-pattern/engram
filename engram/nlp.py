@@ -273,9 +273,17 @@ def extract_copula_fact(tokens: list[str], tagged: list[tuple[str, str]], origin
             return result
 
     normalized_original = original.rstrip(".") + "."
-    negated = bool(obj_tokens and obj_tokens[0].lower() in {"not", "never", "no"}) or bool(
-        subject_tokens and subject_tokens[0].lower() == "no"
-    )
+    obj_tagged = tagged[copula_idx + 1 :]
+    negated = bool(subject_tokens and subject_tokens[0].lower() in {"no", "neither", "none", "nothing", "nobody"})
+    if not negated:
+        for word, pos in obj_tagged:
+            lowered = word.lower()
+            if lowered in {"not", "n't", "never", "no", "neither", "none"}:
+                negated = True
+                break
+            if pos in {"RB", "RBR", "RBS"} or word == ",":
+                continue
+            break
     # An extracted fact carries the subject, the copula verb as predicate, the
     # complement as obj, and the original sentence.
     fact = {

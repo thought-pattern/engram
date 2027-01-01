@@ -66,6 +66,7 @@ from engram.constants_graph import (
     STRUCTURED_KEYWORD_PROPOSITION_PROJECTION_QUERY,
     UNCONSTRAINED_ASSERTION_BASIS,
     VECTOR_INDEX_NAME,
+    VECTOR_INDEX_NEGATIVE_DISTANCE_QUERY,
     VECTOR_INDEX_REACH_QUERY,
     VECTOR_PROPOSITION_PROJECTION_QUERY,
     VECTOR_SEARCH_PROPOSITIONS_QUERY,
@@ -92,7 +93,12 @@ from engram.validation import parse_utc_timestamp, require_bool, require_identif
 logger = logging_getLogger(__name__)
 
 
-FIXED_READ_PROCEDURE_QUERIES = (VECTOR_PROPOSITION_PROJECTION_QUERY, VECTOR_SEARCH_PROPOSITIONS_QUERY, VECTOR_INDEX_REACH_QUERY)
+FIXED_READ_PROCEDURE_QUERIES = (
+    VECTOR_PROPOSITION_PROJECTION_QUERY,
+    VECTOR_SEARCH_PROPOSITIONS_QUERY,
+    VECTOR_INDEX_REACH_QUERY,
+    VECTOR_INDEX_NEGATIVE_DISTANCE_QUERY,
+)
 PROPOSITION_PROJECTIONS_BY_IDS_QUERY = (
     "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
     "MATCH (c)-[:USES_PREDICATE]->(predicate:Predicate) "
@@ -121,9 +127,17 @@ CANONICAL_PREDICATE_MATCH_BATCH_QUERY = (
     "WITH surface, toLower(surface) AS folded_surface, canonical_id, primary_label, synonyms, object_type, "
     "folded_id, folded_label, folded_synonyms "
     "WHERE folded_id = folded_surface OR folded_label = folded_surface OR folded_surface IN folded_synonyms "
-    "RETURN surface, canonical_id, primary_label, synonyms, object_type "
-    "ORDER BY surface, CASE WHEN folded_id = folded_surface OR folded_label = folded_surface THEN 0 ELSE 1 END, "
-    "canonical_id LIMIT $limit"
+    "WITH surface, "
+    "CASE WHEN folded_id = folded_surface OR folded_label = folded_surface THEN 0 ELSE 1 END AS match_rank, "
+    "canonical_id, primary_label, synonyms, object_type "
+    "ORDER BY surface, match_rank, canonical_id "
+    "WITH surface, collect({ "
+    "canonical_id: canonical_id, primary_label: primary_label, synonyms: synonyms, object_type: object_type "
+    "})[..$per_input_limit] AS matches "
+    "UNWIND matches AS match "
+    "RETURN surface, match.canonical_id AS canonical_id, match.primary_label AS primary_label, "
+    "match.synonyms AS synonyms, match.object_type AS object_type "
+    "LIMIT $limit"
 )
 RELATION_ONE_HOP_BATCH_QUERY = (
     "MATCH (c:Proposition)-[:HAS_ARGUMENT]->(subject_binding:SemanticBinding)-[:BINDS_ENTITY]->(subject:Entity) "
@@ -137,6 +151,11 @@ RELATION_ONE_HOP_BATCH_QUERY = (
     "AND assertion.lifecycle_disposition = 'active' AND assertion.retired_at IS NULL "
     "AND support.retired_at IS NULL "
     + PROPOSITION_PROJECTION_ASSERTION_SELECTION
+    + "WITH DISTINCT c, subject, predicate, object, assertion "
+    "ORDER BY subject.canonical_id, c.id "
+    "WITH subject, collect({c: c, predicate: predicate, object: object, assertion: assertion})[..$per_input_limit] AS entries "
+    "UNWIND entries AS entry "
+    "WITH entry.c AS c, subject, entry.predicate AS predicate, entry.object AS object, entry.assertion AS assertion "
     + PROPOSITION_PROJECTION_RETURN
     + "1.0 AS structured_match, true AS structured_match_available, "
     "0.0 AS semantic_similarity, false AS semantic_similarity_available, "
@@ -538,7 +557,7 @@ def validate_proposition_projection(value: object) -> dict:
         raise InvalidRequestError(
             "Proposition projection has invalid fields: "
             f"missing={sorted(PROPOSITION_PROJECTION_RECORD_FIELDS - observed)}, "
-            f"extra={sorted(observed - PROPOSITION_PROJECTION_RECORD_FIELDS)}"
+            f"extra={sorted(observed - PROPOSITION_PROJECTION_RECORD_FIELDS, key=repr)}"
         )
     result = proposition_projection(**value)
     return result
@@ -555,7 +574,7 @@ def proposition_projection_from_graph_row(
         raise InvalidRequestError(
             "Proposition projection row has invalid fields: "
             f"missing={sorted(PROPOSITION_PROJECTION_FIELDS - observed)}, "
-            f"extra={sorted(observed - PROPOSITION_PROJECTION_FIELDS)}"
+            f"extra={sorted(observed - PROPOSITION_PROJECTION_FIELDS, key=repr)}"
         )
     if not isinstance(projection_id, PropositionProjectionQuery):
         raise InvalidRequestError("Proposition projection query identifier is unsupported")
@@ -726,8 +745,12 @@ def nearest_passing_rows(
         if len(rows) >= limit or window >= ceiling:
             break
         reach = connection.execute(VECTOR_INDEX_REACH_QUERY, {**reach_parameters, "window": window})
-        reached = reach[0].get("reached", 0) if reach and isinstance(reach[0], dict) else 0
-        if isinstance(reached, bool) or not isinstance(reached, int) or reached < window or reached <= previous_reached:
+        if not isinstance(reach, list) or len(reach) != 1 or not isinstance(reach[0], Mapping) or "reached" not in reach[0]:
+            raise RuntimeError("vector index reach query returned a malformed result")
+        reached = reach[0].get("reached")
+        if isinstance(reached, bool) or not isinstance(reached, int) or reached < 0:
+            raise RuntimeError("vector index reach query returned an invalid count")
+        if reached < window or reached <= previous_reached:
             break
         previous_reached = reached
         window = min(window * 2, ceiling)
@@ -877,6 +900,7 @@ class MemGraphConnection:
         self.reconnect_needed = False
         self.reconnect_failures = 0
         self.reconnect_future = ()
+        self.on_reconnect: object = ()
         self.loop = ()
         self.loop_thread = ()
         # Guards the fields above. It is never held while waiting on the loop.
@@ -891,19 +915,19 @@ class MemGraphConnection:
 
     def socket_opening(self, address) -> list:
         """The pool's resolver: count each socket the pool opens, so its keepalive watchdog is set."""
-        self.opened += 1
+        with self.internal_lock:
+            self.opened += 1
         return [address]
 
-    def keep_opened_sockets_alive(self, *, in_flight: bool = False) -> None:
+    def keep_opened_sockets_alive(self) -> None:
         """Set the keepalive watchdog on every socket the pool opened once it finishes connecting."""
-        opened = self.opened
-        if opened != self.kept_alive:
+        with self.internal_lock:
+            opened = self.opened
+            pending = opened != self.kept_alive
+        if pending:
             configured = keep_graph_sockets_alive(self.host, self.port)
             with self.internal_lock:
-                if not in_flight:
-                    self.active_sockets = max(0, configured)
-                    self.kept_alive = opened
-                elif configured <= 0:
+                if configured <= 0:
                     self.active_sockets = 0
                 elif configured > self.active_sockets:
                     newly_established = configured - self.active_sockets
@@ -1016,48 +1040,54 @@ class MemGraphConnection:
             log("Graph database reconnect failed at %s:%d (%s)", self.host, self.port, failure_origin(err))
             result = False
             return result
-        check_loop = asyncio_get_running_loop()
-        verified_report = self.schema_report
-        if self.schema_checked or self.schema_report:
-            try:
-                verified_report = await asyncio_to_thread(
-                    verify_schema,
-                    DriverSchemaConnection(self, check_loop, driver),
-                    packaged_schema(),
-                )
-                if not verified_report.get("valid", False):
-                    raise RuntimeError(f"graph database schema preflight failed: {verified_report}")
-            except Exception as err:
+        published = False
+        try:
+            check_loop = asyncio_get_running_loop()
+            verified_report = self.schema_report
+            if self.schema_checked or self.schema_report:
+                try:
+                    verified_report = await asyncio_to_thread(
+                        verify_schema,
+                        DriverSchemaConnection(self, check_loop, driver),
+                        packaged_schema(),
+                    )
+                    if not verified_report.get("valid", False):
+                        raise RuntimeError(f"graph database schema preflight failed: {verified_report}")
+                except Exception as err:
+                    with self.internal_lock:
+                        self.schema_report = verified_report if isinstance(verified_report, dict) else {}
+                        self.reconnect_failures += 1
+                        first_failure = self.reconnect_failures == 1
+                    log = logger.warning if first_failure else logger.debug
+                    log("Graph database reconnect schema check failed at %s:%d (%s)", self.host, self.port, failure_origin(err))
+                    result = False
+                    return result
+            with self.internal_lock:
+                disconnected = self.loop is not check_loop
+                if not disconnected:
+                    self.schema_report = verified_report
+                    self.driver = driver
+                    self.available = True
+                    self.reconnect_needed = False
+                    self.reconnect_failures = 0
+                    published = True
+            if disconnected:
+                result = False
+                return result
+        finally:
+            if not published:
                 try:
                     await driver.close()
                 finally:
                     with self.internal_lock:
                         self.active_sockets = 0
                         self.kept_alive = self.opened
-                        self.schema_report = verified_report if isinstance(verified_report, dict) else {}
-                        self.reconnect_failures += 1
-                        first_failure = self.reconnect_failures == 1
-                log = logger.warning if first_failure else logger.debug
-                log("Graph database reconnect schema check failed at %s:%d (%s)", self.host, self.port, failure_origin(err))
-                result = False
-                return result
-        with self.internal_lock:
-            disconnected = self.loop is not check_loop
-            if not disconnected:
-                self.schema_report = verified_report
-                self.driver = driver
-                self.available = True
-                self.reconnect_needed = False
-                self.reconnect_failures = 0
-        if disconnected:
+        callback = self.on_reconnect
+        if callable(callback):
             try:
-                await driver.close()
-            finally:
-                with self.internal_lock:
-                    self.active_sockets = 0
-                    self.kept_alive = self.opened
-            result = False
-            return result
+                await asyncio_to_thread(callback)
+            except Exception as err:
+                logger.warning("Post-reconnect readiness probe failed (%s)", failure_origin(err))
         logger.info("Reconnected to graph database at %s:%d", self.host, self.port)
         result = True
         return result
@@ -1131,7 +1161,7 @@ class MemGraphConnection:
         try:
             # A connection the pool opens for this statement gets its watchdog within one check while the statement waits.
             while futures_wait((future,), timeout=GRAPH_KEEPALIVE_CHECK_SECONDS).not_done:
-                self.keep_opened_sockets_alive(in_flight=True)
+                self.keep_opened_sockets_alive()
             result = future.result()
         except Exception as err:
             if is_connection_error(err):
@@ -1182,6 +1212,7 @@ class MemGraphConnection:
         index_name: str = PROPOSITION_VECTOR_INDEX_NAME,
         limit: int = DEFAULT_GRAPH_VECTOR_LIMIT,
         min_similarity: float = DEFAULT_VECTOR_MIN_SIMILARITY,
+        allowed_owner_id: str = "",
     ) -> list:
         """Search active two-entity fact Propositions through the fixed ANN read, widened until ``limit`` pass.
 
@@ -1202,6 +1233,8 @@ class MemGraphConnection:
             or not 0.0 <= float(min_similarity) <= 1.0
         ):
             raise ValueError("min_similarity must be between 0 and 1")
+        if not isinstance(allowed_owner_id, str):
+            raise ValueError("allowed_owner_id must be a string")
         projection_timestamp(evaluation_time, True, "graph vector evaluation time")
         result = nearest_passing_rows(
             self,
@@ -1211,6 +1244,7 @@ class MemGraphConnection:
                 "query_embedding": embedding,
                 "min_similarity": float(min_similarity),
                 "evaluation_time": evaluation_time,
+                "allowed_owner_id": allowed_owner_id,
             },
             limit,
         )
@@ -1422,32 +1456,35 @@ class MemGraphConnection:
         if not terms:
             result: dict[str, list[dict]] = {}
             return result
-        batch_limit = min(MAX_GRAPH_READ_ROWS, max(row_limit, len(terms) * (row_limit + 1)))
-        rows = self.execute(
-            CANONICAL_PREDICATE_MATCH_BATCH_QUERY,
-            {"surfaces": list(terms), "limit": batch_limit},
-        )
-        if not isinstance(rows, list) or len(rows) > batch_limit:
-            raise InvalidRequestError("canonical Predicate batch query returned an invalid collection")
         grouped: dict[str, list[dict]] = {term: [] for term in terms}
         seen_ids: dict[str, set[str]] = {term: set() for term in terms}
         expected_fields = CANONICAL_PREDICATE_MATCH_FIELDS | {"surface"}
-        for row in rows:
-            if not isinstance(row, Mapping) or set(row) != expected_fields:
-                raise InvalidRequestError("canonical Predicate batch row has invalid fields")
-            surface_value = require_text(row.get("surface", ""), "canonical Predicate surface", MAX_RELATION_LABEL_BYTES)
-            if surface_value not in grouped:
-                continue
-            predicate_row = {field: item for field, item in row.items() if field in CANONICAL_PREDICATE_MATCH_FIELDS}
-            decoded_row = canonical_predicate_match_from_graph_row(predicate_row)
-            canonical_id = decoded_row.get("canonical_id", "")
-            surface_seen = seen_ids.get(surface_value, set())
-            if canonical_id in surface_seen:
-                raise InvalidRequestError("canonical Predicate query returned duplicate identities")
-            surface_seen.add(canonical_id)
-            bucket = grouped.get(surface_value, [])
-            if len(bucket) < row_limit:
-                bucket.append(decoded_row)
+        chunk_size = max(1, MAX_GRAPH_READ_ROWS // row_limit)
+        for offset in range(0, len(terms), chunk_size):
+            chunk = terms[offset : offset + chunk_size]
+            batch_limit = len(chunk) * row_limit
+            rows = self.execute(
+                CANONICAL_PREDICATE_MATCH_BATCH_QUERY,
+                {"surfaces": list(chunk), "per_input_limit": row_limit, "limit": batch_limit},
+            )
+            if not isinstance(rows, list) or len(rows) > batch_limit:
+                raise InvalidRequestError("canonical Predicate batch query returned an invalid collection")
+            for row in rows:
+                if not isinstance(row, Mapping) or set(row) != expected_fields:
+                    raise InvalidRequestError("canonical Predicate batch row has invalid fields")
+                surface_value = require_text(row.get("surface", ""), "canonical Predicate surface", MAX_RELATION_LABEL_BYTES)
+                if surface_value not in grouped:
+                    continue
+                predicate_row = {field: item for field, item in row.items() if field in CANONICAL_PREDICATE_MATCH_FIELDS}
+                decoded_row = canonical_predicate_match_from_graph_row(predicate_row)
+                canonical_id = decoded_row.get("canonical_id", "")
+                surface_seen = seen_ids.get(surface_value, set())
+                if canonical_id in surface_seen:
+                    raise InvalidRequestError("canonical Predicate query returned duplicate identities")
+                surface_seen.add(canonical_id)
+                bucket = grouped.get(surface_value, [])
+                if len(bucket) < row_limit:
+                    bucket.append(decoded_row)
         result = {}
         for term in terms:
             folded_term = term.casefold()
@@ -1487,23 +1524,28 @@ class MemGraphConnection:
         if not subjects:
             result: dict[str, list[dict]] = {}
             return result
-        batch_limit = min(MAX_GRAPH_READ_ROWS, max(row_limit, len(subjects) * row_limit))
-        rows = self.execute(
-            RELATION_ONE_HOP_BATCH_QUERY,
-            {
-                "subject_entity_ids": list(subjects),
-                "predicate_id": predicate,
-                "include_historical": include_historical,
-                "limit": batch_limit,
-                **assertion_basis_parameters(basis_window),
-            },
-        )
-        decoded = decode_relation_projection_rows(rows, batch_limit)
         grouped: dict[str, list[dict]] = {subject: [] for subject in subjects}
-        for item in decoded:
-            subject_id = item.get("projection", {}).get("subject_entity_id", "")
-            if subject_id in grouped and len(grouped.get(subject_id, [])) < row_limit:
-                grouped.get(subject_id, []).append(item)
+        basis_params = assertion_basis_parameters(basis_window)
+        chunk_size = max(1, MAX_GRAPH_READ_ROWS // row_limit)
+        for offset in range(0, len(subjects), chunk_size):
+            chunk = subjects[offset : offset + chunk_size]
+            batch_limit = len(chunk) * row_limit
+            rows = self.execute(
+                RELATION_ONE_HOP_BATCH_QUERY,
+                {
+                    "subject_entity_ids": list(chunk),
+                    "predicate_id": predicate,
+                    "include_historical": include_historical,
+                    "per_input_limit": row_limit,
+                    "limit": batch_limit,
+                    **basis_params,
+                },
+            )
+            decoded = decode_relation_projection_rows(rows, batch_limit)
+            for item in decoded:
+                subject_id = item.get("projection", {}).get("subject_entity_id", "")
+                if subject_id in grouped and len(grouped.get(subject_id, [])) < row_limit:
+                    grouped.get(subject_id, []).append(item)
         result = grouped
         return result
 

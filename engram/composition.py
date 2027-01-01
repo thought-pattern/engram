@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from logging import getLogger as logging_getLogger
-from re import compile as re_compile
+from re import compile as re_compile, search as re_search
 
 from engram.constants_evidence import PropositionEligibilityReason
 from engram.constants_identity import QueryOperator
@@ -293,6 +293,48 @@ def composition_plan_to_dict(value: object) -> dict:
     return result
 
 
+def composition_plan_from_dict(value: object) -> dict:
+    """Decode one serialized composition plan dictionary into a validated native plan."""
+    if not isinstance(value, dict) or set(value) != COMPOSITION_PLAN_FIELDS:
+        raise InvalidRequestError("CompositionPlan has invalid fields")
+    try:
+        operator = GraphCompositionOperator(str(value.get("operator", "")))
+    except ValueError as err:
+        raise InvalidRequestError("composition plan operator is unsupported") from err
+    raw_steps = value.get("steps", ())
+    if not isinstance(raw_steps, (list, tuple)) or not raw_steps:
+        raise InvalidRequestError("composition plan steps must be a non-empty sequence")
+    decoded_steps = []
+    for raw_step in raw_steps:
+        if not isinstance(raw_step, dict) or set(raw_step) != COMPOSITION_STEP_FIELDS:
+            raise InvalidRequestError("CompositionStep has invalid fields")
+        try:
+            expected_type = ExpectedObjectType(str(raw_step.get("expected_object_type", "")))
+        except ValueError as err:
+            raise InvalidRequestError("composition step expected_object_type is unsupported") from err
+        step_copy = dict(raw_step)
+        step_copy["expected_object_type"] = expected_type
+        decoded_steps.append(validate_composition_step(step_copy))
+    raw_aggregation = value.get("aggregation_inputs", ())
+    if not isinstance(raw_aggregation, (list, tuple)):
+        raise InvalidRequestError("composition plan aggregation_inputs must be a sequence")
+    result = composition_plan(
+        operator,
+        value.get("root_entity_id", ""),
+        value.get("root_label", ""),
+        tuple(decoded_steps),
+        value.get("terminal_binding", ""),
+        aggregation_inputs=tuple(raw_aggregation),
+        descending=value.get("descending", False),
+        max_hops=value.get("max_hops", 0),
+        max_rows=value.get("max_rows", 0),
+        max_branches=value.get("max_branches", 0),
+        max_candidates_per_step=value.get("max_candidates_per_step", 0),
+        max_path_propositions=value.get("max_path_propositions", 0),
+    )
+    return result
+
+
 def graph_composition_operator(frame: object) -> GraphCompositionOperator:
     """Map one query frame to the closed graph algebra without guessing unsupported intent."""
     current = validate_query_frame(frame)
@@ -304,12 +346,12 @@ def graph_composition_operator(frame: object) -> GraphCompositionOperator:
     if operator == QueryOperator.EXISTS:
         return GraphCompositionOperator.EXISTS
     if operator == QueryOperator.COMPARE:
-        if any(value in normalized for value in ("minimum", "earliest", "smallest", "lowest")):
-            return GraphCompositionOperator.MIN
-        if any(value in normalized for value in ("maximum", "latest", "largest", "highest")):
-            return GraphCompositionOperator.MAX
-        if any(value in normalized for value in ("order", "ordered", "sort", "sorted")):
+        if re_search(r"\b(?:order|ordered|sort|sorted)\b", normalized):
             return GraphCompositionOperator.ORDER
+        if re_search(r"\b(?:minimum|earliest|smallest|lowest)\b", normalized):
+            return GraphCompositionOperator.MIN
+        if re_search(r"\b(?:maximum|latest|largest|highest)\b", normalized):
+            return GraphCompositionOperator.MAX
         raise InvalidRequestError(CompositionReason.UNSUPPORTED_QUERY.value)
     if operator in {
         QueryOperator.WHO,

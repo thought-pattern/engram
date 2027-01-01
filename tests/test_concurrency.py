@@ -5,11 +5,11 @@ threads at once and then assert the core invariants: no exceptions escaped,
 the statement index is consistent, and the metrics counters saw every event.
 """
 
-from threading import Thread as threading_Thread
+from threading import Event as threading_Event, Thread as threading_Thread, get_ident as threading_get_ident
 
 from engram import pipeline, sessions
 from engram.constants_artifacts import Tier
-from engram.core import Engram
+from engram.core import Engram, OwnedRLock
 from engram.nlp import extract_fact
 
 THREADS = 4
@@ -112,6 +112,24 @@ def test_concurrent_user_chat_contexts_are_isolated() -> None:
         assert all(entry.startswith(f"hello user-{n} item ") for entry in history)
 
 
+class ObservedLock(OwnedRLock):
+    """OwnedRLock that signals when another thread arrives to acquire it while held."""
+
+    def __init__(self, holder_id: int, statement_lock: OwnedRLock) -> None:
+        super().__init__()
+        self.holder_id = holder_id
+        self.statement_lock = statement_lock
+        self.contender_arrived = threading_Event()
+        self.held_statement_at_arrival = False
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if threading_get_ident() != self.holder_id and not self.contender_arrived.is_set():
+            self.held_statement_at_arrival = self.statement_lock.held_by_current_thread()
+            self.contender_arrived.set()
+        result = super().acquire(blocking, timeout)
+        return result
+
+
 def assert_statement_lock_free_while_mutation_lock_is_held(engram: Engram, target) -> None:
     """Run ``target`` while this thread holds mutation_lock, as a store in progress would.
 
@@ -119,15 +137,35 @@ def assert_statement_lock_free_while_mutation_lock_is_held(engram: Engram, targe
     holding statement_lock, so this thread can still take statement_lock.
     A worker that takes statement_lock first would deadlock with a real store.
     """
-    worker = threading_Thread(target=target)
-    with engram.mutation_lock:
-        worker.start()
-        worker.join(timeout=0.5)
-        acquired = engram.statement_lock.acquire(timeout=2)
-        if acquired:
-            engram.statement_lock.release()
-    worker.join(timeout=10)
+    original_mutation_lock = engram.mutation_lock
+    observed_mutation_lock = ObservedLock(threading_get_ident(), engram.statement_lock)
+    engram.mutation_lock = observed_mutation_lock
+    errors: list[BaseException] = []
 
+    def run_target() -> None:
+        try:
+            target()
+        except Exception as err:
+            errors.append(err)
+            observed_mutation_lock.contender_arrived.set()
+
+    worker = threading_Thread(target=run_target)
+    try:
+        with engram.mutation_lock:
+            worker.start()
+            arrived = observed_mutation_lock.contender_arrived.wait(timeout=5)
+            worker_blocked = worker.is_alive()
+            acquired = engram.statement_lock.acquire(blocking=False)
+            if acquired:
+                engram.statement_lock.release()
+        worker.join(timeout=10)
+    finally:
+        engram.mutation_lock = original_mutation_lock
+
+    assert errors == []
+    assert arrived
+    assert worker_blocked
+    assert not observed_mutation_lock.held_statement_at_arrival
     assert acquired
     assert not worker.is_alive()
 

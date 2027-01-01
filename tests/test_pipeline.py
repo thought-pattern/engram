@@ -328,12 +328,14 @@ def test_wildcard_category_is_what_the_session_records() -> None:
 def test_content_keyword_gate_question_words_alone_are_no_evidence() -> None:
     """A keyword set of only question words must not clear the statement bar."""
     engram = Engram()
-    engram.store("Alright!", pattern="WHY NOT", tier=Tier.STATIC)
+    engram.store("Alright!", keyword_source="what", tier=Tier.STATIC)
 
-    result = pipeline.respond(engram, "why why why why why")
+    result = pipeline.respond(engram, "what what what", high_confidence=0.6)
 
-    assert "source" in result
-    assert result.get("source", "") != "statement"
+    assert result.get("keywords", []) == ["what"]
+    assert result.get("matches", [])
+    assert result.get("score", 0.0) >= 0.6
+    assert result.get("source", "") == "none"
 
 
 def test_content_keyword_gate_single_content_keyword_still_retrieves_statement() -> None:

@@ -2,7 +2,6 @@
 
 from datetime import UTC, datetime, timedelta
 from threading import Thread
-from time import monotonic as time_monotonic
 from unittest.mock import patch
 
 from pytest import fixture, raises as pytest_raises
@@ -13,8 +12,6 @@ from engram.core import Engram
 from engram.graph import MemGraphConnection
 from engram.service import EngramCore
 from tests.bolt_stub import BoltStub, Structure
-
-FAIL_FAST_SECONDS = 0.05
 
 
 @fixture(name="stub")
@@ -65,12 +62,13 @@ def test_a_lost_connection_makes_later_reads_fail_fast_until_the_after_turn_reco
     lose_one_query(stub, client)
     assert client.available is False
 
-    # The rest of the turn does not touch the database.
+    # The rest of the turn refuses locally without invoking the graph transport.
     queries_sent = len(stub.queries)
-    started = time_monotonic()
-    with pytest_raises(RuntimeError, match="unavailable"):
+    with (
+        patch.object(client, "run_on", side_effect=AssertionError("unavailable read must bypass graph transport")),
+        pytest_raises(RuntimeError, match="unavailable"),
+    ):
         client.execute("RETURN 1 AS ready")
-    assert time_monotonic() - started < FAIL_FAST_SECONDS
     assert len(stub.queries) == queries_sent
 
     stub.mode = "answer"

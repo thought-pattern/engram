@@ -291,14 +291,25 @@ def load_static_data(engram, pairs: list[dict]) -> int:
         )
         if has_process_state:
             raise ValueError("static data can only be loaded into a fresh Engram")
-        for pair in normalized_pairs:
-            engram.store(
-                pair.get("text", ""),
-                tier=Tier.STATIC,
-                pattern=pair.get("pattern", ""),
-                that=pair.get("that", ""),
-                topic=pair.get("topic", ""),
-                template=pair.get("template", {}),
-            )
+        stored_ids: list[str] = []
+        prior_sequence = engram.next_statement_sequence
+        try:
+            for pair in normalized_pairs:
+                stored_id = engram.store(
+                    pair.get("text", ""),
+                    tier=Tier.STATIC,
+                    pattern=pair.get("pattern", ""),
+                    that=pair.get("that", ""),
+                    topic=pair.get("topic", ""),
+                    template=pair.get("template", {}),
+                )
+                stored_ids.append(stored_id)
+        except BaseException:
+            for stored_id in reversed(stored_ids):
+                if stored_id in engram.statement_by_id:
+                    engram.evict_statement(stored_id)
+            engram.eviction_count = 0
+            engram.next_statement_sequence = prior_sequence
+            raise
     result = len(normalized_pairs)
     return result

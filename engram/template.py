@@ -78,6 +78,7 @@ def template_context(
     category_count: int = 0,
     vocabulary_count: int = 0,
     evaluation_time: str = "",
+    allowed_owner_id: str = "",
     # Callbacks (set by processor)
     redirect_fn=(),
     learn_fn=(),
@@ -113,6 +114,7 @@ def template_context(
         "category_count": category_count,
         "vocabulary_count": vocabulary_count,
         "evaluation_time": selected_evaluation_time,
+        "allowed_owner_id": allowed_owner_id,
         "bindings": {},
         "interpolated": False,
         "response_state": {"unknown": False},
@@ -194,9 +196,21 @@ def get_that(ctx: dict, response_idx: int = 1, sentence_idx: int = 1) -> str:
     return result
 
 
+def template_moment(context: dict) -> datetime:
+    """Return the parsed UTC turn timestamp captured in ``context``."""
+    raw = context.get("evaluation_time", "")
+    if isinstance(raw, str) and raw:
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        parsed = datetime.fromisoformat(normalized)
+        moment = parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        return moment
+    moment = datetime.now(UTC)
+    return moment
+
+
 def simple_variable_values(context: dict) -> dict[str, str]:
     """Render the current value of each centralized simple-variable token."""
-
+    moment = template_moment(context)
     result = {
         TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("topic", ""): context.get("predicates", {}).get("topic", ""),
         TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("input", ""): context.get("input_text", ""),
@@ -204,17 +218,18 @@ def simple_variable_values(context: dict) -> dict[str, str]:
         TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("id", ""): context.get("session_id", ""),
         TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("size", ""): str(context.get("category_count", 0)),
         TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("vocabulary", ""): str(context.get("vocabulary_count", 0)),
-        TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("date", ""): datetime.now().strftime("%B %d, %Y"),
-        TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("time", ""): datetime.now().strftime("%H:%M:%S"),
+        TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("date", ""): moment.strftime("%B %d, %Y"),
+        TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("time", ""): moment.strftime("%H:%M:%S"),
         TEMPLATE_SIMPLE_VARIABLE_TOKENS.get("program", ""): context.get("bot", {}).get("name", "ENGRAM"),
     }
     return result
 
 
-def format_template_date(date_format: str, token: str) -> str:
+def format_template_date(date_format: str, token: str, moment: datetime | None = None) -> str:
     """Render a ``{date:...}`` token; a format strftime rejects leaves the token as written."""
+    target = moment if moment is not None else datetime.now(UTC)
     try:
-        formatted = datetime.now().strftime(date_format)
+        formatted = target.strftime(date_format)
     except ValueError:
         return token
     return formatted
@@ -609,6 +624,7 @@ class TemplateProcessor:
 
         evaluation_time = projection_timestamp(context.get("evaluation_time", ""), True, "template evaluation time")
         params["evaluation_time"] = evaluation_time
+        params["allowed_owner_id"] = str(context.get("allowed_owner_id", "") or "")
 
         context["interpolated"] = True
         records = graph(query, params)
@@ -708,7 +724,7 @@ class TemplateProcessor:
             return True, value
         match = date_format_pattern.fullmatch(token)
         if match:
-            value = format_template_date(match.group(1), token)
+            value = format_template_date(match.group(1), token, template_moment(context))
             return True, value
         # Unknown braces stay literal text.
         return False, token

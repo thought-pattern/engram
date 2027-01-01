@@ -96,25 +96,33 @@ def counted_canonical_lookups(resolver, budget: dict, usage: dict) -> tuple:
     def entity_lookup(surface: str, *, limit: int, cooperative_check=()) -> list:
         remaining = max(0, budget.get("max_graph_rows", 0) - usage.get("graph_rows", 0))
         if not remaining:
+            usage["row_limit_exhausted"] = True
             return []
+        effective_limit = min(limit, remaining)
         rows = resolver.internal_engram.canonical_entity_matches(
             surface,
-            limit=min(limit, remaining),
+            limit=effective_limit,
             cooperative_check=cooperative_check,
         )
         usage["graph_rows"] = usage.get("graph_rows", 0) + len(rows)
+        if remaining < limit and len(rows) >= effective_limit:
+            usage["row_limit_exhausted"] = True
         return rows
 
     def predicate_lookup(surface: str, *, limit: int, cooperative_check=()) -> list:
         remaining = max(0, budget.get("max_graph_rows", 0) - usage.get("graph_rows", 0))
         if not remaining:
+            usage["row_limit_exhausted"] = True
             return []
+        effective_limit = min(limit, remaining)
         rows = resolver.internal_engram.canonical_predicate_matches(
             surface,
-            limit=min(limit, remaining),
+            limit=effective_limit,
             cooperative_check=cooperative_check,
         )
         usage["graph_rows"] = usage.get("graph_rows", 0) + len(rows)
+        if remaining < limit and len(rows) >= effective_limit:
+            usage["row_limit_exhausted"] = True
         return rows
 
     result = (entity_lookup, predicate_lookup)
@@ -147,10 +155,21 @@ def composition_refusal(
 
 def compile_composition_plan(resolver, frame: dict, budget: dict, started: int, question: RelationQuestion, check) -> dict:
     """Resolve the composed subject and predicates into one bounded linear plan, or a completed refusal."""
-    usage = {"graph_rows": 0}
+    usage = {"graph_rows": 0, "row_limit_exhausted": False}
     entity_lookup, predicate_lookup = counted_canonical_lookups(resolver, budget, usage)
     subject = resolve_canonical_subject(frame, entity_lookup, question=question, cooperative_check=check)
     subject_status = subject.get("status", CanonicalResolutionStatus.MISS)
+    if usage.get("row_limit_exhausted", False):
+        refusal = composition_refusal(
+            resolver,
+            started,
+            CompositionReason.ROW_LIMIT.value,
+            subject_status,
+            usage.get("graph_rows", 0),
+            exhausted_dimensions=("graph_rows",),
+        )
+        compiled = {"refusal": refusal}
+        return compiled
     if subject_status != CanonicalResolutionStatus.SELECTED:
         reason = (
             CompositionReason.IDENTITY_AMBIGUOUS
@@ -161,6 +180,17 @@ def compile_composition_plan(resolver, frame: dict, budget: dict, started: int, 
         return compiled
     try:
         predicates = resolve_composition_predicates(frame, subject, predicate_lookup, check)
+        if usage.get("row_limit_exhausted", False):
+            refusal = composition_refusal(
+                resolver,
+                started,
+                CompositionReason.ROW_LIMIT.value,
+                subject_status,
+                usage.get("graph_rows", 0),
+                exhausted_dimensions=("graph_rows",),
+            )
+            compiled = {"refusal": refusal}
+            return compiled
         operator = graph_composition_operator(frame)
         remaining_rows = budget.get("max_graph_rows", 0) - usage.get("graph_rows", 0)
         if remaining_rows < 2 * len(predicates):
@@ -183,6 +213,17 @@ def compile_composition_plan(resolver, frame: dict, budget: dict, started: int, 
             max_rows=min(64, remaining_rows),
         )
     except InvalidRequestError as err:
+        if usage.get("row_limit_exhausted", False):
+            refusal = composition_refusal(
+                resolver,
+                started,
+                CompositionReason.ROW_LIMIT.value,
+                subject_status,
+                usage.get("graph_rows", 0),
+                exhausted_dimensions=("graph_rows",),
+            )
+            compiled = {"refusal": refusal}
+            return compiled
         reason = str(err)
         if reason not in {value.value for value in CompositionReason}:
             reason = CompositionReason.UNSUPPORTED_QUERY.value

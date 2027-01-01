@@ -12,10 +12,35 @@ from engram.constants_language import MAX_PATTERN_WORDS
 from engram.errors import InvalidRequestError, ResourceExhaustedError
 from engram.facts_spacy import extract_facts
 from engram.nlp import extract_fact, fact_query_patterns, fact_subject_upper
-from engram.pattern import pattern_word_count
+from engram.pattern import PatternMatcher, pattern_word_count
 from engram.statement_store import visible_to
 
 logger = logging_getLogger("engram.core")
+
+
+def normalized_path_claimants(engram, pattern: str, owner: str) -> tuple[set[str], bool]:
+    """Return visible statement IDs claiming ``pattern``'s normalized path and whether an unmapped entry holds it."""
+    matchers = [engram.pattern_matcher]
+    if owner and owner in engram.human_matchers:
+        matchers.append(engram.human_matchers.get(owner))
+    claimed: set[str] = set()
+    unmapped_claim = False
+    for matcher in matchers:
+        if matcher is None:
+            continue
+        for entry in matcher.path_entries(pattern):
+            raw_pattern = entry.get("pattern", "")
+            matched_ids = [
+                statement_id
+                for statement_id in engram.pattern_statements.get(raw_pattern, ())
+                if visible_to(engram.statement_by_id.get(statement_id, {}), owner)
+            ]
+            if matched_ids:
+                claimed.update(matched_ids)
+            else:
+                unmapped_claim = True
+    result = (claimed, unmapped_claim)
+    return result
 
 
 def learn_fact_with_id(
@@ -65,23 +90,20 @@ def learn_fact_with_id(
         replaced_ids = set(engram.replaceable_statement_ids(subject_pattern, "", "", owner))
 
         aliases = []
+        subject_path = PatternMatcher.path_key({"pattern": subject_pattern})
+        seen_alias_paths = {subject_path}
         for query_pattern in fact_query_patterns(fact)[1:]:
             query_pattern = query_pattern.strip()
-            claimed = {
-                statement_id
-                for statement_id in engram.pattern_statements.get(query_pattern, ())
-                if visible_to(engram.statement_by_id.get(statement_id, {}), owner)
-            }
+            if not query_pattern or pattern_word_count(query_pattern) > MAX_PATTERN_WORDS:
+                continue
+            alias_path = PatternMatcher.path_key({"pattern": query_pattern})
+            if alias_path in seen_alias_paths:
+                continue
+            claimed, unmapped_claim = normalized_path_claimants(engram, query_pattern, owner)
             shadows_shared = bool(owner) and engram.pattern_matcher.holds_category(query_pattern)
-            if (
-                query_pattern
-                and query_pattern != subject_pattern
-                and pattern_word_count(query_pattern) <= MAX_PATTERN_WORDS
-                and claimed <= replaced_ids
-                and not shadows_shared
-            ):
+            if claimed <= replaced_ids and not unmapped_claim and not shadows_shared:
                 aliases.append(query_pattern)
-        aliases = list(dict.fromkeys(aliases))
+                seen_alias_paths.add(alias_path)
 
         stored_id = engram.store(
             text=fact.get("original", ""),

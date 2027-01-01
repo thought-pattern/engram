@@ -148,21 +148,23 @@ def query_frame(
         raise InvalidRequestError("frame temporal_query must be a TemporalQuery") from err
     if not isinstance(inheritance, tuple):
         raise InvalidRequestError("frame inheritance must be a tuple of InheritanceProvenance values")
+    if len(inheritance) > MAX_TRACE_STEPS:
+        raise InvalidRequestError("frame inheritance must be bounded and unique")
     try:
         validated_inheritance = tuple(validate_inheritance_provenance(value) for value in inheritance)
     except InvalidRequestError as err:
         raise InvalidRequestError("frame inheritance must be a tuple of InheritanceProvenance values") from err
     inheritance_signatures = tuple(inheritance_provenance_signature(value) for value in validated_inheritance)
-    if len(validated_inheritance) > MAX_TRACE_STEPS or len(set(inheritance_signatures)) != len(validated_inheritance):
+    if len(set(inheritance_signatures)) != len(validated_inheritance):
         raise InvalidRequestError("frame inheritance must be bounded and unique")
     if not isinstance(rewrite_chain, tuple):
         raise InvalidRequestError("frame rewrite_chain must be a tuple of RewriteTraceStep values")
+    if len(rewrite_chain) > MAX_TRACE_STEPS:
+        raise InvalidRequestError(f"frame rewrite_chain exceeds the limit of {MAX_TRACE_STEPS}")
     try:
         validated_rewrite_chain = tuple(validate_rewrite_trace_step(value) for value in rewrite_chain)
     except InvalidRequestError as err:
         raise InvalidRequestError("frame rewrite_chain must be a tuple of RewriteTraceStep values") from err
-    if len(validated_rewrite_chain) > MAX_TRACE_STEPS:
-        raise InvalidRequestError(f"frame rewrite_chain exceeds the limit of {MAX_TRACE_STEPS}")
     try:
         validated_scope = validate_scope_key(scope)
     except IdentityValidationError as err:
@@ -263,7 +265,11 @@ def query_frame_to_dict(value: object) -> dict[str, object]:
 def query_frame_from_dict(value: object) -> dict:
     data = exact_mapping(value, "QueryFrame", QUERY_FRAME_FIELDS)
     inheritance = require_list(data.get("inheritance", []), "frame inheritance")
+    if len(inheritance) > MAX_TRACE_STEPS:
+        raise InvalidRequestError("frame inheritance must be bounded and unique")
     rewrites = require_list(data.get("rewrite_chain", []), "frame rewrite_chain")
+    if len(rewrites) > MAX_TRACE_STEPS:
+        raise InvalidRequestError(f"frame rewrite_chain exceeds the limit of {MAX_TRACE_STEPS}")
     try:
         expected_type = ExpectedObjectType(
             require_any_text(data.get("expected_object_type", ""), "expected_object_type", MAX_ENUM_WIRE_BYTES, allow_empty=False)

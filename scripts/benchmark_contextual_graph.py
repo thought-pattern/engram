@@ -115,6 +115,7 @@ class BenchmarkGraph:
         }
 
     def canonical_entity_matches(self, surface: str, *, limit: int):
+        """Return canonical entity matches for a surface form up to limit."""
         normalized = normalize_retrieval_key(surface)
         values = []
         for canonical_id, label, aliases, entity_type in self.entities:
@@ -132,6 +133,7 @@ class BenchmarkGraph:
         return result
 
     def canonical_predicate_matches(self, surface: str, *, limit: int):
+        """Return canonical predicate matches for a surface form up to limit."""
         normalized = normalize_retrieval_key(surface)
         values = []
         for canonical_id, label, synonyms, object_type in self.predicates:
@@ -157,6 +159,7 @@ class BenchmarkGraph:
         include_historical: bool = False,
         basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS,
     ):
+        """Return matching one-hop relation projections for the subject and predicate."""
         del include_historical, basis_window
         self.one_hop_calls.append((subject_entity_id, predicate_id, limit))
         result = [
@@ -168,6 +171,7 @@ class BenchmarkGraph:
         return result
 
     def proposition_projection_by_id(self, proposition_id: str, basis_window: dict = UNCONSTRAINED_ASSERTION_BASIS):
+        """Return the current by-id proposition projection if present."""
         del basis_window
         stored = self.results.get(proposition_id, {})
         if not stored:
@@ -196,6 +200,7 @@ def internal_percentile(values: list[float], fraction: float) -> float:
 
 
 def validate_manifest(value: object) -> dict:
+    """Validate the top-level fields, partitions, cases, and turns of a manifest."""
     if not isinstance(value, dict) or set(value) != {"benchmark_id", "authored_at", "partitions"}:
         raise ValueError("benchmark manifest has invalid top-level fields")
     if value.get("benchmark_id", "") != "section8-relation-followup":
@@ -221,6 +226,7 @@ def validate_manifest(value: object) -> dict:
 
 
 def run(manifest_path: Path) -> dict:
+    """Execute the contextual relation follow-up benchmark and return its report."""
     manifest = validate_manifest(json_loads(manifest_path.read_text(encoding="utf-8")))
     if not SPACY_PIPELINES.pipeline():
         raise RuntimeError("Section 8 benchmark requires the pre-provisioned spaCy model")
@@ -252,9 +258,10 @@ def run(manifest_path: Path) -> dict:
                 if not isinstance(frame, dict) or "inheritance" not in frame:
                     raise RuntimeError("benchmark resolution frame is malformed")
                 observed_inheritance = sorted(item.get("field_name", "") for item in frame.get("inheritance", []))
-                responses = [candidate.get("response", "") for candidate in result.get("response_candidates", [])]
                 if result.get("selected_candidate_available", False):
-                    responses.append(result.get("selected_candidate", {}).get("response", ""))
+                    responses = [result.get("selected_candidate", {}).get("response", "")]
+                else:
+                    responses = [candidate.get("response", "") for candidate in result.get("response_candidates", [])]
                 response_contains = turn.get("response_contains", "")
                 checks = {
                     "outcome": result.get("outcome", ResolutionOutcome.MISS).value == turn.get("expected_outcome", ""),

@@ -135,6 +135,14 @@ def eligibility_decision(
         evaluation_time_available,
         "eligibility evaluation_time",
     )
+    repo_available = require_bool(
+        artifact_repository_available,
+        "artifact_repository_available",
+    )
+    if answer_eligible and not (base_eligible and available and repo_available):
+        raise InvalidRequestError(
+            "direct_answer_eligible requires lifecycle_base_eligible, evaluation_time_available, and artifact_repository_available"
+        )
     result = {
         "statement_id": normalized_statement_id,
         "generation": generation,
@@ -144,10 +152,7 @@ def eligibility_decision(
         "evaluation_time": timestamp,
         "evaluation_time_available": available,
         "namespace": require_namespace(namespace),
-        "artifact_repository_available": require_bool(
-            artifact_repository_available,
-            "artifact_repository_available",
-        ),
+        "artifact_repository_available": repo_available,
     }
     return result
 

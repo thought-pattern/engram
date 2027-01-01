@@ -9,6 +9,7 @@ from engram.constants_resolution import ACCOUNTING_FINALIZATION_FIELDS, MAX_ACCO
 from engram.errors import (
     ConflictError,
     InvalidRequestError,
+    ResourceNotFoundError,
 )
 from engram.feedback_values import (
     canonical_fingerprint,
@@ -194,19 +195,18 @@ class ResolutionAccountingFinalizer:
                 for observation in resolver_value.get("accounting", ())
             }
             candidate_ids = tuple(sorted(observations))
-            repository = self.internal_engram.response_repository
-            missing_ids = tuple(statement_id for statement_id in candidate_ids if not repository.has_artifact(statement_id))
-            if missing_ids:
-                raise InvalidRequestError("observed accepted response no longer exists")
             if accepted_statement_id and accepted_statement_id not in observations:
                 raise InvalidRequestError("accepted_statement_id was not an observed candidate")
             accounting_replayed = False
             if candidate_ids:
-                accounting_mutation = self.internal_accepted_response_service.finalize_resolution_accounting(
-                    candidate_ids,
-                    accepted_statement_id,
-                    accounting_receipt_id("finalize", request_id),
-                )
+                try:
+                    accounting_mutation = self.internal_accepted_response_service.finalize_resolution_accounting(
+                        candidate_ids,
+                        accepted_statement_id,
+                        accounting_receipt_id("finalize", request_id),
+                    )
+                except ResourceNotFoundError as err:
+                    raise InvalidRequestError("observed accepted response no longer exists") from err
                 accounting_replayed = bool(accounting_mutation.get("replayed", False))
             finalization = accounting_finalization(
                 candidate_ids,

@@ -9,18 +9,22 @@
   <main>
     <header><div><p class="eyebrow">TAPESTRY / ENGRAM</p><h1>Engram Health</h1><p class="subtle">Service readiness, gRPC activity, and recall and resolution.</p></div><div id="connection" class="status">Connecting</div></header>
     <p id="scope" class="subtle">Waiting for the first observation.</p><p id="notice" class="notice" hidden></p>
-    <section id="standard-summary" class="panel health-summary" aria-label="Service summary"></section>
-    <section class="panel" id="dependency-issues" hidden>
-      <h2>Dependency Issues</h2><div class="table-scroll"><table><thead><tr><th>Dependency</th><th>State</th><th>Reason</th></tr></thead><tbody id="dependency-issue-rows"></tbody></table></div>
+    <section class="page-group" aria-labelledby="group-status">
+      <h2 class="group-title" id="group-status">Status</h2>
+      <section id="standard-summary" class="panel health-summary" aria-label="Service summary"></section>
+      <section class="panel" id="dependency-issues" hidden>
+        <h2>Dependency Issues</h2><div class="table-scroll"><table><thead><tr><th>Dependency</th><th>State</th><th>Reason</th></tr></thead><tbody id="dependency-issue-rows"></tbody></table></div>
+      </section>
+      <section class="panel"><h2>Engram</h2><dl id="engram-facts"></dl></section>
     </section>
-    <section class="tables">
-      <article class="panel"><h2>Engram</h2><dl id="engram-facts"></dl></article>
-      <article class="panel"><h2>Recall and Resolution</h2><dl id="recall-facts"></dl></article>
+    <section class="page-group" aria-labelledby="group-work">
+      <h2 class="group-title" id="group-work">Work</h2>
+      <section class="panel"><h2>Recall and Resolution</h2><dl id="recall-facts"></dl></section>
+      <section class="panel">
+        <h2>Resolvers</h2><div class="table-scroll"><table><thead><tr><th>Resolver</th><th>Invocations</th><th>States</th><th>Selected</th></tr></thead><tbody id="resolver-rows"></tbody></table></div>
+      </section>
+      <div id="standard-detail"></div>
     </section>
-    <section class="panel">
-      <h2>Resolvers</h2><div class="table-scroll"><table><thead><tr><th>Resolver</th><th>Invocations</th><th>States</th><th>Selected</th></tr></thead><tbody id="resolver-rows"></tbody></table></div>
-    </section>
-    <div id="standard-detail"></div>
     <footer>Read-only observation of this process only · no conversation text, human names or IDs, facts or controls <span id="observed"></span></footer>
   </main>
 </body>

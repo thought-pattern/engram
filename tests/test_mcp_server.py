@@ -225,13 +225,25 @@ def test_regulator_learn_propose_resolve_and_retire_share_one_process_core() -> 
 def test_add_fact_is_shared_but_does_not_change_user_context() -> None:
     service = MCPConversationService()
     service.start(human_id="Alice", initial_bot_text="Initial context.")
-    before = service.inspect().get("session", {})
+    try:
+        before = service.inspect().get("session", {})
 
-    fact = service.add_fact("Tokyo is the capital of Japan.", source_label="research")
-    after = service.inspect().get("session", {})
+        fact = service.add_fact("Tokyo is the capital of Japan.", source_label="research")
+        after = service.inspect().get("session", {})
+
+        core, _ = service.require_active()
+        second = core.start_conversation(human_id="Bob")
+        recalled = core.chat(
+            "Bob",
+            "What is Tokyo?",
+            conversation_token=str(second.get("conversation_token", "") or ""),
+        )
+    finally:
+        service.stop()
 
     assert fact.get("source_label", "") == "research"
     assert after == before
+    assert recalled.get("response", "") == "Tokyo is the capital of Japan."
 
 
 def test_mcp_protocol_exposes_no_disk_memory_parameters() -> None:

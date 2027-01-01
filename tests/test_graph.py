@@ -354,7 +354,7 @@ def test_template_graph_operations_graph_query_list_format():
     }
 
     result = processor.process(template, ctx)
-    assert "KNOWS" in result or "LIKES" in result
+    assert result == "Info: Alice KNOWS Bob. Alice LIKES Pizza"
 
 
 # ENGRAM exposes graph recall only through every runtime path.
@@ -467,7 +467,7 @@ def test_read_only_graph_wiring_connection_has_no_writer_and_rejects_before_conn
 
 def test_read_only_graph_wiring_internal_vector_search_is_fixed_and_generic_call_stays_refused():
     stub = BoltStub()
-    stub.rows = []
+    stub.row_queue = [[], [{"reached": 0}]]
     client = MemGraphConnection(host="127.0.0.1", port=stub.port)
     try:
         assert client.connect()

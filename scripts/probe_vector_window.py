@@ -214,10 +214,14 @@ def graph_report(config_path: str, queries: int) -> dict:
         samples = client.execute(QUERY_SAMPLE_QUERY, {"queries": queries})
         evaluation_time = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         totals = {}
+        executed_vectors = 0
+        skipped_samples = 0
         for sample in samples:
             embedding = [float(value) for value in sample.get("embedding", []) or []]
             if not embedding:
+                skipped_samples += 1
                 continue
+            executed_vectors += 1
             for asked in ASKED_COUNTS:
                 fact_parameters = {
                     "index_name": PROPOSITION_VECTOR_INDEX_NAME,
@@ -275,7 +279,11 @@ def graph_report(config_path: str, queries: int) -> dict:
                 }
                 current = totals.get(asked, {})
                 totals[asked] = {name: current.get(name, 0) + value if name != "asked" else value for name, value in counts.items()}
-        report = {"query_vectors": len(samples), "by_asked": [totals.get(asked, {}) for asked in ASKED_COUNTS]}
+        report = {
+            "query_vectors": executed_vectors,
+            "skipped_samples": skipped_samples,
+            "by_asked": [totals.get(asked, {}) for asked in ASKED_COUNTS],
+        }
         return report
     finally:
         client.disconnect()

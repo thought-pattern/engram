@@ -198,16 +198,18 @@ def test_engram_query_query_increments_query_count() -> None:
 def test_engram_query_query_with_session_context() -> None:
     engram = Engram()
     engram.store("Paris is the capital of France")
-    engram.store("France has a population of 67 million")
+    population_id = engram.store("France has a population of 67 million")
 
     session_id = sessions.start_session(engram)
     sessions.update_session_context(engram, session_id, "Paris is the capital of France")
 
-    # "population" alone might not match, but with context it should
     result = engram.query("What is its population?", context_id=session_id)
 
-    # Context expansion adds "Paris" and "France" keywords
-    assert len(result.get("keywords", [])) > 1
+    keywords = result.get("keywords", [])
+    matches = result.get("matches", [])
+    assert {"population", "paris", "france"}.issubset(set(keywords))
+    assert matches
+    assert population_id in {stmt.get("id", "") for stmt, _ in matches}
 
 
 # Tests for hit recording.
@@ -263,12 +265,18 @@ def test_engram_record_hit_record_hit_with_statement_id() -> None:
 def test_engram_record_hit_record_hit_unknown_statement_id() -> None:
     """An unknown statement id updates keyword stats and nothing else."""
     engram = Engram()
-    engram.store("Paris is the capital of France")
+    stmt_id = engram.store("Paris is the capital of France")
 
     engram.query("capital of France")
     engram.record_hit(["capital"], statement_id="stmt_missing")
 
+    stmt = engram.get_statement(stmt_id)
     assert engram.hit_count == 1
+    assert engram.keywords.get("capital", {}).get("hit_count", 0) == 1
+    assert "hit_count" in stmt
+    assert stmt.get("hit_count", 0) == 0
+    assert "last_hit_available" in stmt
+    assert stmt.get("last_hit_available", False) is False
 
 
 def test_engram_record_hit_pattern_query_records_statement_usage() -> None:
@@ -562,6 +570,8 @@ def test_engram_sessions_expire_sessions() -> None:
 
     assert count == 1
     assert metrics.get_session_count(engram) == 1
+    assert "old" not in engram.sessions
+    assert "new" in engram.sessions
 
 
 def test_engram_sessions_list_sessions() -> None:
@@ -780,23 +790,33 @@ def test_engram_context_matching_pattern_with_that() -> None:
 def test_engram_context_matching_pattern_with_topic_and_that() -> None:
     """Pattern with both topic and that should require both."""
     engram = Engram()
-    session_id = sessions.start_session(engram)
+    topic_only_session = sessions.start_session(engram)
+    that_only_session = sessions.start_session(engram)
+    full_context_session = sessions.start_session(engram)
 
     # Add patterns with increasing specificity
     engram.store("Full context", pattern="HELLO", topic="GREETINGS", that="HI THERE")
     engram.store("Topic only", pattern="HELLO", topic="GREETINGS")
     engram.store("General", pattern="HELLO")
 
-    # Test with full context
     with engram.session_lock:
-        session = sessions.get_session(engram, session_id)
-        predicates = session.get("predicates", {})
-        predicates["topic"] = "GREETINGS"
-        session_update_context(session, "Hi there!", moment=engram.clock())
+        sessions.get_session(engram, topic_only_session).get("predicates", {})["topic"] = "GREETINGS"
+        session_update_context(sessions.get_session(engram, that_only_session), "Hi there!", moment=engram.clock())
+        full_session = sessions.get_session(engram, full_context_session)
+        full_session.get("predicates", {})["topic"] = "GREETINGS"
+        session_update_context(full_session, "Hi there!", moment=engram.clock())
 
-    result = engram.pattern_query("hello", context_id=session_id)
-    assert result
-    assert result[2] == "Full context"
+    topic_result = engram.pattern_query("hello", context_id=topic_only_session)
+    assert topic_result
+    assert topic_result[2] == "Topic only"
+
+    that_result = engram.pattern_query("hello", context_id=that_only_session)
+    assert that_result
+    assert that_result[2] == "General"
+
+    full_result = engram.pattern_query("hello", context_id=full_context_session)
+    assert full_result
+    assert full_result[2] == "Full context"
 
 
 def test_engram_context_matching_thatstar_in_template() -> None:
@@ -1031,7 +1051,7 @@ def test_multi_sentence_input_that_context_flows_between_sentences() -> None:
     # the first response becomes the 'that' for the second sentence
     result = engram.pattern_query("Hello. Yes.", context_id=session_id)
     assert result
-    assert "pizza" in result[2].lower()
+    assert result[2] == "Do you like pizza? I like pizza too!"
 
 
 def test_multi_sentence_input_no_match_returns_empty_result() -> None:
@@ -1189,9 +1209,13 @@ def test_input_output_cleanup_query_corrects_typo() -> None:
 def test_input_output_cleanup_spell_correction_disabled() -> None:
     config = engram_config(use_spell_correction=False)
     engram = Engram(config=config)
-    engram.store("Cats are small felines.", pattern="TELL ME ABOUT CATS")
+    engram.store("The capital of France is Paris.")
 
-    assert engram.pattern_query("tell me abotu cats") == ()
+    result = engram.query("capitla")
+
+    assert result.get("matches", []) == []
+    assert "capitla" in result.get("keywords", [])
+    assert "capital" not in result.get("keywords", [])
 
 
 def test_input_output_cleanup_response_polish_repairs_casing() -> None:

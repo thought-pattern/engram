@@ -87,13 +87,17 @@ def test_active_has_only_the_three_named_transitions(operation, target) -> None:
 
 
 @pytest_mark.parametrize("state", tuple(TERMINAL_LIFECYCLE_STATES))
+@pytest_mark.parametrize("target", tuple(LifecycleState))
 @pytest_mark.parametrize("operation", tuple(LifecycleOperation))
-def test_non_active_lifecycle_states_are_terminal(state, operation) -> None:
-    decision = lifecycle_transition_decision(state, LifecycleState.ACTIVE, operation)
+def test_non_active_lifecycle_states_are_terminal(state, target, operation) -> None:
+    decision = lifecycle_transition_decision(state, target, operation)
 
+    expected_reason = (
+        LifecycleDecisionReason.SAME_STATE_NOT_A_TRANSITION if state == target else LifecycleDecisionReason.TERMINAL_STATE
+    )
     assert "allowed" in decision
     assert decision.get("allowed", False) is False
-    assert decision.get("reason", LifecycleDecisionReason.ELIGIBLE) == LifecycleDecisionReason.TERMINAL_STATE
+    assert decision.get("reason", LifecycleDecisionReason.ELIGIBLE) == expected_reason
 
 
 def test_superseded_can_only_be_reached_through_explicit_supersession() -> None:

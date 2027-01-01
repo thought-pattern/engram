@@ -4,6 +4,7 @@ from ast import Assign, Call, ClassDef, Constant, Name, parse, walk
 from pathlib import Path
 from subprocess import CalledProcessError, run as subprocess_run
 from sys import executable as sys_executable, stderr
+from tempfile import TemporaryDirectory as tempfile_TemporaryDirectory
 
 from google.protobuf.descriptor_pb2 import FieldDescriptorProto, FileDescriptorProto
 
@@ -32,9 +33,9 @@ SCALAR_INTERFACE_TYPES = {
 }
 
 
-def descriptor_bytes(source: str) -> bytes:
+def descriptor_bytes(source: str, source_path: Path = PROTOBUF_SOURCE) -> bytes:
     """Locate the serialized descriptor bytes in generated protobuf source."""
-    tree = parse(source, filename=str(PROTOBUF_SOURCE))
+    tree = parse(source, filename=str(source_path))
     for node in walk(tree):
         if not isinstance(node, Assign) or len(node.targets) != 1:
             continue
@@ -50,10 +51,10 @@ def descriptor_bytes(source: str) -> bytes:
     raise ValueError("generated protobuf source has no serialized DESCRIPTOR bytes")
 
 
-def normalize_protobuf_source() -> None:
+def normalize_protobuf_source(protobuf_source: Path = PROTOBUF_SOURCE) -> None:
     """Keep the descriptor and current pinned protobuf runtime surface."""
-    source = PROTOBUF_SOURCE.read_text(encoding="utf-8")
-    value = descriptor_bytes(source)
+    source = protobuf_source.read_text(encoding="utf-8")
+    value = descriptor_bytes(source, protobuf_source)
     chunks = [value[index : index + DESCRIPTOR_CHUNK_BYTES] for index in range(0, len(value), DESCRIPTOR_CHUNK_BYTES)]
     descriptor_lines = "\n".join(f"    {chunk!r}" for chunk in chunks)
     source = (
@@ -72,7 +73,7 @@ def normalize_protobuf_source() -> None:
         '    DESCRIPTOR, "engram.engram_pb2", module_globals\n'
         ")\n"
     )
-    PROTOBUF_SOURCE.write_text(source, encoding="utf-8")
+    protobuf_source.write_text(source, encoding="utf-8")
 
 
 def interface_type(field: FieldDescriptorProto) -> str:
@@ -110,11 +111,14 @@ def constructor_type(field: FieldDescriptorProto) -> str:
     return element
 
 
-def normalize_protobuf_interface() -> None:
+def normalize_protobuf_interface(
+    protobuf_source: Path = PROTOBUF_SOURCE,
+    protobuf_interface: Path = PROTOBUF_INTERFACE,
+) -> None:
     """Emit the static interface directly from the current serialized descriptor."""
-    source = PROTOBUF_SOURCE.read_text(encoding="utf-8")
+    source = protobuf_source.read_text(encoding="utf-8")
     descriptor = FileDescriptorProto()
-    descriptor.ParseFromString(descriptor_bytes(source))
+    descriptor.ParseFromString(descriptor_bytes(source, protobuf_source))
     lines = [
         '"""Static interface for the generated current Engram protobuf messages."""',
         "",
@@ -158,12 +162,12 @@ def normalize_protobuf_interface() -> None:
         else:
             lines.append("    def __init__(self) -> None: ...")
         lines.append("")
-    PROTOBUF_INTERFACE.write_text("\n".join(lines), encoding="utf-8")
+    protobuf_interface.write_text("\n".join(lines), encoding="utf-8")
 
 
-def remove_class(source: str, class_name: str) -> str:
+def remove_class(source: str, class_name: str, source_path: Path = GRPC_SOURCE) -> str:
     """Remove one generated experimental static-client class."""
-    tree = parse(source, filename=str(GRPC_SOURCE))
+    tree = parse(source, filename=str(source_path))
     target = next((node for node in tree.body if isinstance(node, ClassDef) and node.name == class_name), ())
     if not target:
         return source
@@ -180,9 +184,9 @@ def remove_class(source: str, class_name: str) -> str:
     return result
 
 
-def normalize_grpc_source() -> None:
+def normalize_grpc_source(grpc_source: Path = GRPC_SOURCE) -> None:
     """Keep only the supported stub/servicer API and exact imports."""
-    source = GRPC_SOURCE.read_text(encoding="utf-8")
+    source = grpc_source.read_text(encoding="utf-8")
     source = source.replace(
         "import grpc\nimport warnings\n",
         "from grpc import StatusCode as grpc_StatusCode\n"
@@ -201,47 +205,66 @@ def normalize_grpc_source() -> None:
     if runtime_guard_start < 0 or first_stub < runtime_guard_start:
         raise ValueError("generated gRPC source has no removable runtime guard")
     source = source[:runtime_guard_start] + source[first_stub:]
-    source = remove_class(source, "EngramService")
-    source = remove_class(source, "EngramEvidenceService")
-    GRPC_SOURCE.write_text(source, encoding="utf-8")
+    source = remove_class(source, "EngramService", grpc_source)
+    source = remove_class(source, "EngramEvidenceService", grpc_source)
+    grpc_source.write_text(source, encoding="utf-8")
 
 
 def regenerate() -> None:
-    """Generate the current runtime modules and apply repository contracts."""
-    command = (
-        sys_executable,
-        "-m",
-        "grpc_tools.protoc",
-        f"-I{REPOSITORY}",
-        f"--python_out={REPOSITORY}",
-        f"--pyi_out={REPOSITORY}",
-        f"--grpc_python_out={REPOSITORY}",
-        str(PROTO),
-    )
-    subprocess_run(command, check=True, cwd=REPOSITORY)
-    normalize_protobuf_source()
-    normalize_protobuf_interface()
-    normalize_grpc_source()
-    # The repository Black run excludes these generated files (pyproject extend-exclude), so the
-    # generator formats exactly its own output, with the formatter-of-record settings stated
-    # explicitly rather than inherited from configuration discovery.
-    subprocess_run(
-        (
+    """Generate and validate the complete module set in a staging directory before replacing live files."""
+    with tempfile_TemporaryDirectory(prefix=".engram-protocol-stage-", dir=PROTO.parent) as stage_dir:
+        staging_root = Path(stage_dir)
+        staged_package = staging_root / "engram"
+        staged_package.mkdir(parents=True, exist_ok=True)
+        staged_protobuf = staged_package / PROTOBUF_SOURCE.name
+        staged_interface = staged_package / PROTOBUF_INTERFACE.name
+        staged_grpc = staged_package / GRPC_SOURCE.name
+        command = (
             sys_executable,
             "-m",
-            "black",
-            "--quiet",
-            "-l",
-            "132",
-            "-t",
-            "py311",
-            str(PROTOBUF_SOURCE),
-            str(PROTOBUF_INTERFACE),
-            str(GRPC_SOURCE),
-        ),
-        check=True,
-        cwd=REPOSITORY,
-    )
+            "grpc_tools.protoc",
+            f"-I{REPOSITORY}",
+            f"--python_out={staging_root}",
+            f"--pyi_out={staging_root}",
+            f"--grpc_python_out={staging_root}",
+            str(PROTO),
+        )
+        subprocess_run(command, check=True, cwd=REPOSITORY)
+        staged_pairs = (
+            (staged_protobuf, PROTOBUF_SOURCE),
+            (staged_interface, PROTOBUF_INTERFACE),
+            (staged_grpc, GRPC_SOURCE),
+        )
+        for staged_path, _ in staged_pairs:
+            if not staged_path.is_file():
+                raise ValueError(f"protoc did not generate expected file: {staged_path.name}")
+        normalize_protobuf_source(staged_protobuf)
+        normalize_protobuf_interface(staged_protobuf, staged_interface)
+        normalize_grpc_source(staged_grpc)
+        # The repository Black run excludes these generated files (pyproject extend-exclude), so the
+        # generator formats exactly its own output, with the formatter-of-record settings stated
+        # explicitly rather than inherited from configuration discovery.
+        subprocess_run(
+            (
+                sys_executable,
+                "-m",
+                "black",
+                "--quiet",
+                "-l",
+                "132",
+                "-t",
+                "py311",
+                str(staged_protobuf),
+                str(staged_interface),
+                str(staged_grpc),
+            ),
+            check=True,
+            cwd=REPOSITORY,
+        )
+        for staged_path, _ in staged_pairs:
+            parse(staged_path.read_text(encoding="utf-8"), filename=str(staged_path))
+        for staged_path, live_path in staged_pairs:
+            staged_path.replace(live_path)
 
 
 def main() -> int:

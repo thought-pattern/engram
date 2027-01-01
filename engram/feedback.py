@@ -628,13 +628,15 @@ def statement_feedback_record(
         raise InvalidRequestError("statement feedback record key and raw statistics have invalid types") from err
     if not isinstance(buckets, tuple):
         raise InvalidRequestError("statement feedback buckets must be a tuple of FeedbackBucket values")
+    if len(buckets) > MAX_FEEDBACK_BUCKETS:
+        raise InvalidRequestError("statement feedback buckets must be bounded and ordered")
     try:
         validated_buckets = tuple(validate_feedback_bucket(bucket) for bucket in buckets)
     except InvalidRequestError as err:
         raise InvalidRequestError("statement feedback buckets must be a tuple of FeedbackBucket values") from err
     bucket_starts = tuple(bucket.get("start_at", "") for bucket in validated_buckets)
     bucket_instants = tuple(utc_datetime(start) for start in bucket_starts)
-    if len(validated_buckets) > MAX_FEEDBACK_BUCKETS or tuple(sorted(bucket_instants)) != bucket_instants:
+    if tuple(sorted(bucket_instants)) != bucket_instants:
         raise InvalidRequestError("statement feedback buckets must be bounded and ordered")
     if len(set(bucket_starts)) != len(bucket_starts):
         raise InvalidRequestError("statement feedback bucket starts must be unique")
@@ -696,20 +698,25 @@ def trusted_feedback_record_apply(
     return result
 
 
-def statement_feedback_record_from_dict(value: object) -> dict:
+def statement_feedback_record_from_dict(value: object, max_buckets: int = MAX_FEEDBACK_BUCKETS) -> dict:
     data = exact_mapping(value, "StatementFeedbackRecord", FEEDBACK_RECORD_FIELDS)
     if not isinstance(data.get("key", {}), dict) or not isinstance(data.get("raw", {}), dict):
         raise InvalidRequestError("statement feedback key and raw values must be objects")
-    if not isinstance(data.get("buckets", ()), list) or not all(isinstance(item, dict) for item in data.get("buckets", ())):
+    raw_buckets = data.get("buckets", ())
+    if not isinstance(raw_buckets, list):
+        raise InvalidRequestError("statement feedback buckets must be an array of objects")
+    if len(raw_buckets) > max_buckets:
+        raise InvalidRequestError("statement feedback buckets must be bounded and ordered")
+    if not all(isinstance(item, dict) for item in raw_buckets):
         raise InvalidRequestError("statement feedback buckets must be an array of objects")
     try:
         last_outcome = FeedbackOutcome(data.get("last_outcome", ""))
     except (TypeError, ValueError) as err:
         raise InvalidRequestError("statement feedback contains an unsupported last_outcome") from err
-    buckets = tuple(feedback_bucket_from_dict(item) for item in data.get("buckets", []))
+    buckets = tuple(feedback_bucket_from_dict(item) for item in raw_buckets)
     bucket_starts = tuple(bucket.get("start_at", "") for bucket in buckets)
     bucket_instants = tuple(utc_datetime(start) for start in bucket_starts)
-    if len(buckets) > MAX_FEEDBACK_BUCKETS or tuple(sorted(bucket_instants)) != bucket_instants:
+    if tuple(sorted(bucket_instants)) != bucket_instants:
         raise InvalidRequestError("statement feedback buckets must be bounded and ordered")
     if len(set(bucket_starts)) != len(bucket_starts):
         raise InvalidRequestError("statement feedback bucket starts must be unique")
@@ -740,13 +747,15 @@ def relationship_feedback_record(
         raise InvalidRequestError("relationship feedback record key and raw statistics have invalid types") from err
     if not isinstance(buckets, tuple):
         raise InvalidRequestError("relationship feedback buckets must be a tuple of FeedbackBucket values")
+    if len(buckets) > MAX_FEEDBACK_BUCKETS:
+        raise InvalidRequestError("relationship feedback buckets must be bounded and ordered")
     try:
         validated_buckets = tuple(validate_feedback_bucket(bucket) for bucket in buckets)
     except InvalidRequestError as err:
         raise InvalidRequestError("relationship feedback buckets must be a tuple of FeedbackBucket values") from err
     bucket_starts = tuple(bucket.get("start_at", "") for bucket in validated_buckets)
     bucket_instants = tuple(utc_datetime(start) for start in bucket_starts)
-    if len(validated_buckets) > MAX_FEEDBACK_BUCKETS or tuple(sorted(bucket_instants)) != bucket_instants:
+    if tuple(sorted(bucket_instants)) != bucket_instants:
         raise InvalidRequestError("relationship feedback buckets must be bounded and ordered")
     if len(set(bucket_starts)) != len(bucket_starts):
         raise InvalidRequestError("relationship feedback bucket starts must be unique")
@@ -775,21 +784,26 @@ def validate_relationship_feedback_record(value: object) -> dict:
     return result
 
 
-def relationship_feedback_record_from_dict(value: object, memo: object = ()) -> dict:
+def relationship_feedback_record_from_dict(value: object, memo: object = (), max_buckets: int = MAX_FEEDBACK_BUCKETS) -> dict:
     """Validate and decode one relationship feedback record; ``memo`` is as for its key."""
     data = exact_mapping(value, "RelationshipFeedbackRecord", FEEDBACK_RECORD_FIELDS)
     if not isinstance(data.get("key", {}), dict) or not isinstance(data.get("raw", {}), dict):
         raise InvalidRequestError("relationship feedback key and raw values must be objects")
-    if not isinstance(data.get("buckets", ()), list) or not all(isinstance(item, dict) for item in data.get("buckets", ())):
+    raw_buckets = data.get("buckets", ())
+    if not isinstance(raw_buckets, list):
+        raise InvalidRequestError("relationship feedback buckets must be an array of objects")
+    if len(raw_buckets) > max_buckets:
+        raise InvalidRequestError("relationship feedback buckets must be bounded and ordered")
+    if not all(isinstance(item, dict) for item in raw_buckets):
         raise InvalidRequestError("relationship feedback buckets must be an array of objects")
     try:
         last_outcome = FeedbackOutcome(data.get("last_outcome", ""))
     except (TypeError, ValueError) as err:
         raise InvalidRequestError("relationship feedback contains an unsupported last_outcome") from err
-    buckets = tuple(feedback_bucket_from_dict(item) for item in data.get("buckets", []))
+    buckets = tuple(feedback_bucket_from_dict(item) for item in raw_buckets)
     bucket_starts = tuple(bucket.get("start_at", "") for bucket in buckets)
     bucket_instants = tuple(utc_datetime(start) for start in bucket_starts)
-    if len(buckets) > MAX_FEEDBACK_BUCKETS or tuple(sorted(bucket_instants)) != bucket_instants:
+    if tuple(sorted(bucket_instants)) != bucket_instants:
         raise InvalidRequestError("relationship feedback buckets must be bounded and ordered")
     if len(set(bucket_starts)) != len(bucket_starts):
         raise InvalidRequestError("relationship feedback bucket starts must be unique")
@@ -1094,6 +1108,14 @@ def feedback_state(
         raise InvalidRequestError("feedback policy_suppressions must be a tuple of PolicySuppression values")
     if not isinstance(stale_exclusions, tuple):
         raise InvalidRequestError("feedback stale_exclusions must be a tuple of StaleExclusion values")
+    if len(statement_records) > validated_policy.get("max_statement_records", 0):
+        raise InvalidRequestError("feedback statement records exceed policy capacity")
+    if len(relationship_records) > validated_policy.get("max_relationship_records", 0):
+        raise InvalidRequestError("feedback relationship records exceed policy capacity")
+    if len(policy_suppressions) > validated_policy.get("max_statement_records", 0):
+        raise InvalidRequestError("feedback policy suppressions exceed policy capacity")
+    if len(stale_exclusions) > validated_policy.get("max_statement_records", 0):
+        raise InvalidRequestError("feedback stale exclusions exceed policy capacity")
     validated_statements = tuple(validate_statement_feedback_record(record) for record in statement_records)
     validated_relationships = tuple(validate_relationship_feedback_record(record) for record in relationship_records)
     validated_suppressions = tuple(validate_policy_suppression(value) for value in policy_suppressions)
@@ -1144,9 +1166,22 @@ def feedback_state_from_dict(value: object) -> dict:
     for name in ("policy", "receipts"):
         if not isinstance(data.get(name, {}), dict):
             raise InvalidRequestError(f"feedback state {name} must be an object")
-    for name in ("statement_records", "relationship_records", "policy_suppressions", "stale_exclusions"):
+    policy = feedback_policy_from_dict(data.get("policy", {}))
+    statement_capacity = policy.get("max_statement_records", 0)
+    relationship_capacity = policy.get("max_relationship_records", 0)
+    maximum_buckets = policy.get("max_buckets_per_record", 0)
+    for name, limit, error_message in (
+        ("statement_records", statement_capacity, "feedback statement records exceed policy capacity"),
+        ("relationship_records", relationship_capacity, "feedback relationship records exceed policy capacity"),
+        ("policy_suppressions", statement_capacity, "feedback policy suppressions exceed policy capacity"),
+        ("stale_exclusions", statement_capacity, "feedback stale exclusions exceed policy capacity"),
+    ):
         values = data.get(name, ())
-        if not isinstance(values, list) or not all(isinstance(item, dict) for item in values):
+        if not isinstance(values, list):
+            raise InvalidRequestError(f"feedback state {name} must be an array of objects")
+        if len(values) > limit:
+            raise InvalidRequestError(error_message)
+        if not all(isinstance(item, dict) for item in values):
             raise InvalidRequestError(f"feedback state {name} must be an array of objects")
     statement_values = data.get("statement_records", [])
     relationship_values = data.get("relationship_records", [])
@@ -1154,7 +1189,7 @@ def feedback_state_from_dict(value: object) -> dict:
     exclusion_values = data.get("stale_exclusions", [])
     parsed_statements = tuple(
         sorted(
-            (statement_feedback_record_from_dict(item) for item in statement_values),
+            (statement_feedback_record_from_dict(item, maximum_buckets) for item in statement_values),
             key=lambda record: trusted_feedback_key_fingerprint(record.get("key", {})),
         )
     )
@@ -1163,12 +1198,12 @@ def feedback_state_from_dict(value: object) -> dict:
     )
     parsed_relationships = tuple(
         sorted(
-            (relationship_feedback_record_from_dict(item, memo) for item in relationship_values),
+            (relationship_feedback_record_from_dict(item, memo, maximum_buckets) for item in relationship_values),
             key=lambda record: trusted_feedback_key_fingerprint(record.get("key", {})),
         )
     )
     result = feedback_state_from_validated_components(
-        feedback_policy_from_dict(data.get("policy", {})),
+        policy,
         parsed_statements,
         parsed_relationships,
         tuple(policy_suppression_from_dict(item) for item in suppression_values),
