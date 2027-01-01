@@ -27,7 +27,7 @@ srsly==2.5.6
 thinc==10.0.0
 weasel==1.1.0
 
-en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_hftrf-3.8.1/en_core_web_hftrf-3.8.1-py3-none-any.whl
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 
 
 # Knowledge graph: any Bolt graph database (Memgraph, Neo4j) over the neo4j
