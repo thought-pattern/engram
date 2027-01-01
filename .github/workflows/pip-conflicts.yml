@@ -4,14 +4,10 @@ on:
   pull_request:
     paths:
       - "requirements.txt"
-      - "pyproject.toml"
-      - ".github/workflows/pip-conflicts.yml"
   push:
     branches: [develop, main]
     paths:
       - "requirements.txt"
-      - "pyproject.toml"
-      - ".github/workflows/pip-conflicts.yml"
   workflow_dispatch:
 
 permissions:

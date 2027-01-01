@@ -155,7 +155,7 @@ class ConversationRuntime:
         if self.human_id == DEFAULT_HUMAN_ID:
             engram.forget_human_facts(DEFAULT_HUMAN_ID)
 
-    def send(self, text: object, *, allowed_owner_id: str = "") -> dict:
+    def send(self, text: object, *, allowed_workspace_scope: str = "") -> dict:
         """Submit exactly one message and return the complete observable turn."""
         if not isinstance(text, str) or not text.strip():
             raise InvalidRequestError("text must be one non-empty string")
@@ -191,7 +191,7 @@ class ConversationRuntime:
                     context_id=self.session_id,
                     human_id=self.human_id,
                     evaluation_time=canonical_utc(evaluation_clock),
-                    allowed_owner_id=allowed_owner_id,
+                    allowed_workspace_scope=allowed_workspace_scope,
                 )
             finally:
                 if random_token:

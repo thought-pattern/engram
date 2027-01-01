@@ -14,7 +14,6 @@ from engram.constants_artifacts import (
     MAX_RESPONSE_BYTES,
     MAX_SOURCE_LABEL_BYTES,
     LifecycleMutationReason,
-    LifecycleState,
 )
 from engram.constants_feedback import MAX_FEEDBACK_REASON_BYTES
 from engram.constants_identity import MAX_CONTEXT_FINGERPRINT_BYTES, MAX_NAMESPACE_BYTES
@@ -384,12 +383,6 @@ def responses_by_support(core, record_ids: list[str]) -> dict:
         for identifier in record_ids:
             require_any_text(identifier, "record_id", MAX_ARTIFACT_ID_BYTES, blank_is_empty=True)
         wanted = set(record_ids)
-        artifacts = core.engram.response_repository.trusted_artifacts()
-        statement_ids = sorted(
-            identifier
-            for identifier, artifact in artifacts.items()
-            if artifact.get("lifecycle", LifecycleState.RETIRED) == LifecycleState.ACTIVE
-            and any(reference.get("id", "") in wanted for reference in artifact.get("support_references", ()))
-        )
+        statement_ids = core.engram.response_repository.active_ids_by_support(wanted)
         result = {"statement_ids": statement_ids}
         return result

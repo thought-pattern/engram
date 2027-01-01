@@ -1,5 +1,6 @@
 """Thread-safe process-memory feedback ingestion, receipts and history ownership."""
 
+from heapq import heapify as heapq_heapify, heappop as heapq_heappop, heappush as heapq_heappush
 from threading import RLock as threading_RLock
 
 from engram.constants_feedback import (
@@ -104,6 +105,18 @@ def relationship_record_partition(record: dict) -> tuple[str, str, str]:
     return result
 
 
+def relationship_suppression_partition(record: dict) -> tuple[str, str, str]:
+    """Return the suppression index key (statement, namespace, policy) of a relationship aggregate."""
+    key = record.get("key", {})
+    statement = key.get("statement", {})
+    result = (
+        statement.get("statement_id", ""),
+        key.get("scope", {}).get("namespace", ""),
+        statement.get("policy_fingerprint", ""),
+    )
+    return result
+
+
 def record_partitions(records: dict, partition) -> dict:
     """Index record fingerprints by history partition, keeping record order."""
     partitions: dict[tuple, dict[str, bool]] = {}
@@ -137,6 +150,25 @@ class FeedbackStore:
             state = feedback_state()
         validated_state = validate_feedback_state(state)
         self.internal_lock = threading_RLock()
+        self.state_dirty = False
+        self.internal_policy: dict = {}
+        self.internal_statement_records: dict = {}
+        self.internal_relationship_records: dict = {}
+        self.internal_statement_partitions: dict = {}
+        self.internal_relationship_partitions: dict = {}
+        self.internal_suppression_relationships: dict = {}
+        self.internal_policy_suppressions: dict = {}
+        self.internal_stale_exclusions: dict = {}
+        self.internal_statement_heap: list = []
+        self.internal_relationship_heap: list = []
+        self.internal_policy_suppression_heap: list = []
+        self.internal_stale_exclusion_heap: list = []
+        self.internal_receipts = MutationReceiptLedger()
+        self.internal_statement_evictions = 0
+        self.internal_relationship_evictions = 0
+        self.internal_policy_suppression_evictions = 0
+        self.internal_stale_exclusion_evictions = 0
+        self.internal_state: dict = {}
         self.install(validated_state)
 
     def install(self, state: dict) -> None:
@@ -155,6 +187,9 @@ class FeedbackStore:
         }
         self.internal_statement_partitions = record_partitions(self.internal_statement_records, statement_record_partition)
         self.internal_relationship_partitions = record_partitions(self.internal_relationship_records, relationship_record_partition)
+        self.internal_suppression_relationships = record_partitions(
+            self.internal_relationship_records, relationship_suppression_partition
+        )
         self.internal_policy_suppressions = {
             (value.get("statement_id", ""), value.get("namespace", ""), value.get("policy_fingerprint", "")): value
             for value in policy_suppressions
@@ -163,6 +198,22 @@ class FeedbackStore:
             (value.get("statement_id", ""), value.get("generation", 0), value.get("generation_available", False)): value
             for value in stale_exclusions
         }
+        self.internal_statement_heap = [
+            (utc_datetime(record.get("last_observed_at", "")), key) for key, record in self.internal_statement_records.items()
+        ]
+        heapq_heapify(self.internal_statement_heap)
+        self.internal_relationship_heap = [
+            (utc_datetime(record.get("last_observed_at", "")), key) for key, record in self.internal_relationship_records.items()
+        ]
+        heapq_heapify(self.internal_relationship_heap)
+        self.internal_policy_suppression_heap = [
+            (utc_datetime(record.get("observed_at", "")), key) for key, record in self.internal_policy_suppressions.items()
+        ]
+        heapq_heapify(self.internal_policy_suppression_heap)
+        self.internal_stale_exclusion_heap = [
+            (utc_datetime(record.get("observed_at", "")), key) for key, record in self.internal_stale_exclusions.items()
+        ]
+        heapq_heapify(self.internal_stale_exclusion_heap)
         self.internal_receipts = MutationReceiptLedger(state=state.get("receipts", ()))
         self.internal_statement_evictions = state.get("statement_evictions", 0)
         self.internal_relationship_evictions = state.get("relationship_evictions", 0)
@@ -202,8 +253,13 @@ class FeedbackStore:
             result.internal_relationship_records = dict(self.internal_relationship_records)
             result.internal_statement_partitions = copied_partitions(self.internal_statement_partitions)
             result.internal_relationship_partitions = copied_partitions(self.internal_relationship_partitions)
+            result.internal_suppression_relationships = copied_partitions(self.internal_suppression_relationships)
             result.internal_policy_suppressions = dict(self.internal_policy_suppressions)
             result.internal_stale_exclusions = dict(self.internal_stale_exclusions)
+            result.internal_statement_heap = list(self.internal_statement_heap)
+            result.internal_relationship_heap = list(self.internal_relationship_heap)
+            result.internal_policy_suppression_heap = list(self.internal_policy_suppression_heap)
+            result.internal_stale_exclusion_heap = list(self.internal_stale_exclusion_heap)
             result.internal_receipts = self.internal_receipts.clone()
             result.internal_statement_evictions = self.internal_statement_evictions
             result.internal_relationship_evictions = self.internal_relationship_evictions
@@ -233,19 +289,38 @@ class FeedbackStore:
             result = trusted_feedback_state_copy(state)
             return result
 
-    def adopt(self, candidate: "FeedbackStore") -> None:
+    def adopt(self, candidate: "FeedbackStore", *, take_ownership: bool = False) -> None:
         """Publish an off-live clone of this store without revalidating it."""
         with self.internal_lock, candidate.internal_lock:
             self.internal_state = candidate.internal_state
             self.state_dirty = candidate.state_dirty
             self.internal_policy = candidate.internal_policy
-            self.internal_statement_records = dict(candidate.internal_statement_records)
-            self.internal_relationship_records = dict(candidate.internal_relationship_records)
-            self.internal_statement_partitions = copied_partitions(candidate.internal_statement_partitions)
-            self.internal_relationship_partitions = copied_partitions(candidate.internal_relationship_partitions)
-            self.internal_policy_suppressions = dict(candidate.internal_policy_suppressions)
-            self.internal_stale_exclusions = dict(candidate.internal_stale_exclusions)
-            self.internal_receipts = candidate.internal_receipts.clone()
+            if take_ownership:
+                self.internal_statement_records = candidate.internal_statement_records
+                self.internal_relationship_records = candidate.internal_relationship_records
+                self.internal_statement_partitions = candidate.internal_statement_partitions
+                self.internal_relationship_partitions = candidate.internal_relationship_partitions
+                self.internal_suppression_relationships = candidate.internal_suppression_relationships
+                self.internal_policy_suppressions = candidate.internal_policy_suppressions
+                self.internal_stale_exclusions = candidate.internal_stale_exclusions
+                self.internal_statement_heap = candidate.internal_statement_heap
+                self.internal_relationship_heap = candidate.internal_relationship_heap
+                self.internal_policy_suppression_heap = candidate.internal_policy_suppression_heap
+                self.internal_stale_exclusion_heap = candidate.internal_stale_exclusion_heap
+                self.internal_receipts = candidate.internal_receipts
+            else:
+                self.internal_statement_records = dict(candidate.internal_statement_records)
+                self.internal_relationship_records = dict(candidate.internal_relationship_records)
+                self.internal_statement_partitions = copied_partitions(candidate.internal_statement_partitions)
+                self.internal_relationship_partitions = copied_partitions(candidate.internal_relationship_partitions)
+                self.internal_suppression_relationships = copied_partitions(candidate.internal_suppression_relationships)
+                self.internal_policy_suppressions = dict(candidate.internal_policy_suppressions)
+                self.internal_stale_exclusions = dict(candidate.internal_stale_exclusions)
+                self.internal_statement_heap = list(candidate.internal_statement_heap)
+                self.internal_relationship_heap = list(candidate.internal_relationship_heap)
+                self.internal_policy_suppression_heap = list(candidate.internal_policy_suppression_heap)
+                self.internal_stale_exclusion_heap = list(candidate.internal_stale_exclusion_heap)
+                self.internal_receipts = candidate.internal_receipts.clone()
             self.internal_statement_evictions = candidate.internal_statement_evictions
             self.internal_relationship_evictions = candidate.internal_relationship_evictions
             self.internal_policy_suppression_evictions = candidate.internal_policy_suppression_evictions
@@ -280,6 +355,10 @@ class FeedbackStore:
             updated_statement = trusted_feedback_record_from_observation(statement_key, observation, self.internal_policy)
         frozen_statement = freeze_feedback_record(updated_statement)
         self.internal_statement_records[statement_fingerprint] = frozen_statement
+        heapq_heappush(
+            self.internal_statement_heap,
+            (utc_datetime(frozen_statement.get("last_observed_at", "")), statement_fingerprint),
+        )
         statement_members = self.internal_statement_partitions.setdefault(statement_record_partition(frozen_statement), {})
         statement_members[statement_fingerprint] = True
         relationship_key = {
@@ -296,12 +375,21 @@ class FeedbackStore:
             updated_relationship = trusted_feedback_record_from_observation(relationship_key, observation, self.internal_policy)
         frozen_relationship = freeze_feedback_record(updated_relationship)
         self.internal_relationship_records[relationship_fingerprint] = frozen_relationship
+        heapq_heappush(
+            self.internal_relationship_heap,
+            (utc_datetime(frozen_relationship.get("last_observed_at", "")), relationship_fingerprint),
+        )
         relationship_members = self.internal_relationship_partitions.setdefault(
             relationship_record_partition(frozen_relationship), {}
         )
         relationship_members[relationship_fingerprint] = True
+        suppression_members = self.internal_suppression_relationships.setdefault(
+            relationship_suppression_partition(frozen_relationship), {}
+        )
+        suppression_members[relationship_fingerprint] = True
         outcome = observation.get("outcome", FeedbackOutcome.CANDIDATE)
         observed_at = observation.get("observed_at", "")
+        observed_dt = utc_datetime(observed_at)
         suppression_key = (
             observation.get("statement_id", ""),
             observation.get("scope", {}).get("namespace", ""),
@@ -309,25 +397,26 @@ class FeedbackStore:
         )
         existing_suppression = self.internal_policy_suppressions.get(suppression_key, {})
         if outcome == FeedbackOutcome.REJECTED_POLICY:
+            related_fingerprints = self.internal_suppression_relationships.get(suppression_key, {})
             newer_acceptance = any(
-                rec.get("key", {}).get("scope", {}).get("namespace", "") == suppression_key[1]
-                and rec.get("key", {}).get("statement", {}).get("statement_id", "") == suppression_key[0]
-                and rec.get("key", {}).get("statement", {}).get("policy_fingerprint", "") == suppression_key[2]
-                and rec.get("last_outcome", FeedbackOutcome.CANDIDATE) == FeedbackOutcome.ACCEPTED
-                and utc_datetime(rec.get("last_observed_at", "")) > utc_datetime(observed_at)
-                for rec in self.internal_relationship_records.values()
+                rec.get("last_outcome", FeedbackOutcome.CANDIDATE) == FeedbackOutcome.ACCEPTED
+                and utc_datetime(rec.get("last_observed_at", "")) > observed_dt
+                for fp in related_fingerprints
+                for rec in [self.internal_relationship_records.get(fp, {})]
+                if rec
             )
             if not newer_acceptance:
                 selected_observed_at = observed_at
-                if existing_suppression and utc_datetime(existing_suppression.get("observed_at", "")) > utc_datetime(observed_at):
+                if existing_suppression and utc_datetime(existing_suppression.get("observed_at", "")) > observed_dt:
                     selected_observed_at = existing_suppression.get("observed_at", "")
                 self.internal_policy_suppressions[suppression_key] = freeze_feedback_record(
                     policy_suppression(*suppression_key, selected_observed_at)
                 )
+                heapq_heappush(self.internal_policy_suppression_heap, (utc_datetime(selected_observed_at), suppression_key))
         elif (
             outcome == FeedbackOutcome.ACCEPTED
             and existing_suppression
-            and utc_datetime(observed_at) > utc_datetime(existing_suppression.get("observed_at", ""))
+            and observed_dt > utc_datetime(existing_suppression.get("observed_at", ""))
         ):
             self.internal_policy_suppressions.pop(suppression_key, {})
         if outcome == FeedbackOutcome.REJECTED_STALE:
@@ -338,7 +427,7 @@ class FeedbackStore:
             )
             existing_exclusion = self.internal_stale_exclusions.get(exclusion_key, {})
             selected_observed_at = observed_at
-            if existing_exclusion and utc_datetime(existing_exclusion.get("observed_at", "")) > utc_datetime(observed_at):
+            if existing_exclusion and utc_datetime(existing_exclusion.get("observed_at", "")) > observed_dt:
                 selected_observed_at = existing_exclusion.get("observed_at", "")
             exclusion = stale_exclusion(
                 exclusion_key[0],
@@ -347,6 +436,7 @@ class FeedbackStore:
                 selected_observed_at,
             )
             self.internal_stale_exclusions[exclusion_key] = freeze_feedback_record(exclusion)
+            heapq_heappush(self.internal_stale_exclusion_heap, (utc_datetime(selected_observed_at), exclusion_key))
 
     def enforce_capacity(self) -> None:
         """Evict the least recently observed records until both record sets fit the policy capacities.
@@ -357,10 +447,18 @@ class FeedbackStore:
         statement_capacity = self.internal_policy.get("max_statement_records", 0)
         relationship_capacity = self.internal_policy.get("max_relationship_records", 0)
         while len(self.internal_statement_records) > statement_capacity:
-            oldest_key = min(
-                self.internal_statement_records,
-                key=lambda key: (utc_datetime(self.internal_statement_records.get(key, {}).get("last_observed_at", "")), key),
-            )
+            oldest_key = ""
+            while self.internal_statement_heap:
+                ts, candidate_key = heapq_heappop(self.internal_statement_heap)
+                record = self.internal_statement_records.get(candidate_key, {})
+                if record and utc_datetime(record.get("last_observed_at", "")) == ts:
+                    oldest_key = candidate_key
+                    break
+            if not oldest_key:
+                oldest_key = min(
+                    self.internal_statement_records,
+                    key=lambda key: (utc_datetime(self.internal_statement_records.get(key, {}).get("last_observed_at", "")), key),
+                )
             remove_partition_member(
                 self.internal_statement_partitions,
                 statement_record_partition(self.internal_statement_records.get(oldest_key, {})),
@@ -369,29 +467,62 @@ class FeedbackStore:
             del self.internal_statement_records[oldest_key]
             self.internal_statement_evictions += 1
         while len(self.internal_relationship_records) > relationship_capacity:
-            oldest_key = min(
-                self.internal_relationship_records,
-                key=lambda key: (utc_datetime(self.internal_relationship_records.get(key, {}).get("last_observed_at", "")), key),
-            )
+            oldest_key = ""
+            while self.internal_relationship_heap:
+                ts, candidate_key = heapq_heappop(self.internal_relationship_heap)
+                record = self.internal_relationship_records.get(candidate_key, {})
+                if record and utc_datetime(record.get("last_observed_at", "")) == ts:
+                    oldest_key = candidate_key
+                    break
+            if not oldest_key:
+                oldest_key = min(
+                    self.internal_relationship_records,
+                    key=lambda key: (
+                        utc_datetime(self.internal_relationship_records.get(key, {}).get("last_observed_at", "")),
+                        key,
+                    ),
+                )
+            evicted = self.internal_relationship_records.get(oldest_key, {})
             remove_partition_member(
                 self.internal_relationship_partitions,
-                relationship_record_partition(self.internal_relationship_records.get(oldest_key, {})),
+                relationship_record_partition(evicted),
+                oldest_key,
+            )
+            remove_partition_member(
+                self.internal_suppression_relationships,
+                relationship_suppression_partition(evicted),
                 oldest_key,
             )
             del self.internal_relationship_records[oldest_key]
             self.internal_relationship_evictions += 1
         while len(self.internal_policy_suppressions) > statement_capacity:
-            oldest_key = min(
-                self.internal_policy_suppressions,
-                key=lambda key: (utc_datetime(self.internal_policy_suppressions.get(key, {}).get("observed_at", "")), key),
-            )
+            oldest_key = ()
+            while self.internal_policy_suppression_heap:
+                ts, candidate_key = heapq_heappop(self.internal_policy_suppression_heap)
+                record = self.internal_policy_suppressions.get(candidate_key, {})
+                if record and utc_datetime(record.get("observed_at", "")) == ts:
+                    oldest_key = candidate_key
+                    break
+            if not oldest_key:
+                oldest_key = min(
+                    self.internal_policy_suppressions,
+                    key=lambda key: (utc_datetime(self.internal_policy_suppressions.get(key, {}).get("observed_at", "")), key),
+                )
             del self.internal_policy_suppressions[oldest_key]
             self.internal_policy_suppression_evictions += 1
         while len(self.internal_stale_exclusions) > statement_capacity:
-            oldest_key = min(
-                self.internal_stale_exclusions,
-                key=lambda key: (utc_datetime(self.internal_stale_exclusions.get(key, {}).get("observed_at", "")), key),
-            )
+            oldest_key = ()
+            while self.internal_stale_exclusion_heap:
+                ts, candidate_key = heapq_heappop(self.internal_stale_exclusion_heap)
+                record = self.internal_stale_exclusions.get(candidate_key, {})
+                if record and utc_datetime(record.get("observed_at", "")) == ts:
+                    oldest_key = candidate_key
+                    break
+            if not oldest_key:
+                oldest_key = min(
+                    self.internal_stale_exclusions,
+                    key=lambda key: (utc_datetime(self.internal_stale_exclusions.get(key, {}).get("observed_at", "")), key),
+                )
             del self.internal_stale_exclusions[oldest_key]
             self.internal_stale_exclusion_evictions += 1
 
@@ -444,7 +575,7 @@ class FeedbackStore:
             planned = self.internal_plan(request_id, validated_observations, lifecycle_status)
             replayed = planned.get("replayed", False)
             if not replayed:
-                self.adopt(planned.get("candidate", self))
+                self.adopt(planned.get("candidate", self), take_ownership=True)
             result = {"receipt": planned.get("receipt", {}), "replayed": replayed}
             return result
 

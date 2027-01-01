@@ -1212,7 +1212,7 @@ class MemGraphConnection:
         index_name: str = PROPOSITION_VECTOR_INDEX_NAME,
         limit: int = DEFAULT_GRAPH_VECTOR_LIMIT,
         min_similarity: float = DEFAULT_VECTOR_MIN_SIMILARITY,
-        allowed_owner_id: str = "",
+        allowed_workspace_scope: str = "",
     ) -> list:
         """Search active two-entity fact Propositions through the fixed ANN read, widened until ``limit`` pass.
 
@@ -1233,8 +1233,8 @@ class MemGraphConnection:
             or not 0.0 <= float(min_similarity) <= 1.0
         ):
             raise ValueError("min_similarity must be between 0 and 1")
-        if not isinstance(allowed_owner_id, str):
-            raise ValueError("allowed_owner_id must be a string")
+        if not isinstance(allowed_workspace_scope, str):
+            raise ValueError("allowed_workspace_scope must be a string")
         projection_timestamp(evaluation_time, True, "graph vector evaluation time")
         result = nearest_passing_rows(
             self,
@@ -1244,7 +1244,7 @@ class MemGraphConnection:
                 "query_embedding": embedding,
                 "min_similarity": float(min_similarity),
                 "evaluation_time": evaluation_time,
-                "allowed_owner_id": allowed_owner_id,
+                "allowed_workspace_scope": allowed_workspace_scope,
             },
             limit,
         )

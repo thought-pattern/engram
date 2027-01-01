@@ -78,7 +78,7 @@ def template_context(
     category_count: int = 0,
     vocabulary_count: int = 0,
     evaluation_time: str = "",
-    allowed_owner_id: str = "",
+    allowed_workspace_scope: str = "",
     # Callbacks (set by processor)
     redirect_fn=(),
     learn_fn=(),
@@ -114,7 +114,7 @@ def template_context(
         "category_count": category_count,
         "vocabulary_count": vocabulary_count,
         "evaluation_time": selected_evaluation_time,
-        "allowed_owner_id": allowed_owner_id,
+        "allowed_workspace_scope": allowed_workspace_scope,
         "bindings": {},
         "interpolated": False,
         "response_state": {"unknown": False},
@@ -624,7 +624,7 @@ class TemplateProcessor:
 
         evaluation_time = projection_timestamp(context.get("evaluation_time", ""), True, "template evaluation time")
         params["evaluation_time"] = evaluation_time
-        params["allowed_owner_id"] = str(context.get("allowed_owner_id", "") or "")
+        params["allowed_workspace_scope"] = str(context.get("allowed_workspace_scope", "") or "")
 
         context["interpolated"] = True
         records = graph(query, params)

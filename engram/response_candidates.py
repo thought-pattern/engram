@@ -17,9 +17,9 @@ logger = logging_getLogger(__name__)
 
 def sparse_candidates(engram, text: str, scope, *, limit: int, max_working_memory_bytes: int, artifact_filter=()) -> dict:
     """Search request-local sparse structures derived from the current artifacts."""
-    artifacts = engram.response_repository.trusted_artifacts()
+    state = engram.response_repository.trusted_state()
     result = search_sparse_artifacts(
-        tuple(artifacts.values()),
+        state.get("artifacts", {}),
         text,
         scope,
         engram.config.get("sparse", {}),
@@ -28,6 +28,7 @@ def sparse_candidates(engram, text: str, scope, *, limit: int, max_working_memor
         trusted_artifacts=True,
         index=engram.sparse_index,
         artifact_filter=artifact_filter,
+        source_state_generation=state.get("state_generation", -1),
     )
     return result
 
