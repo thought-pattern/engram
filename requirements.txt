@@ -85,7 +85,7 @@ pydantic==2.14.4
 # pydantic-core
 pygments==2.21.1
 pyjwt==2.15.1
-pyopenssl==26.4.0
+pyopenssl==26.5.1
 python-multipart==0.0.34
 pytz==2026.6
 referencing==0.37.0
